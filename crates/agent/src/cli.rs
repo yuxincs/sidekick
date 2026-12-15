@@ -256,7 +256,8 @@ impl Cli {
 }
 
 fn affirmative(line: &str) -> bool {
-    matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+    // EOF or a truncated response is never consent.
+    line.ends_with('\n') && matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y")
 }
 
 pub async fn pairing_event(event: PairingEvent) -> bool {
@@ -267,15 +268,14 @@ pub async fn pairing_event(event: PairingEvent) -> bool {
             false
         }
         PairingEvent::FileFallback {
-            reason,
-            timeout_seconds,
+            timeout_seconds, ..
         } => {
             if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
                 return false;
             }
-            eprintln!("{}", reason.escape_debug());
+            eprintln!("Sidekick couldn't use macOS Keychain.");
             eprint!(
-                "Save this device token in a private, unencrypted file instead? [y/N] ({timeout_seconds}s) "
+                "Save the device token in a private, unencrypted file instead? ({timeout_seconds}s) [y/N] "
             );
             // A blocked terminal read must not hold up shutdown on timeout.
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -285,7 +285,10 @@ pub async fn pairing_event(event: PairingEvent) -> bool {
                     io::stdin().lock().take(64).read_line(&mut line).is_ok() && affirmative(&line);
                 let _ = tx.send(yes);
             });
-            rx.await.unwrap_or(false)
+            tokio::select! {
+                choice = rx => choice.unwrap_or(false),
+                _ = tokio::signal::ctrl_c() => false,
+            }
         }
     }
 }
@@ -367,4 +370,59 @@ pub fn print_status(s: &Status, json: bool) -> Result<()> {
 
 fn on_off(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_defaults_follow_the_invoking_interface() {
+        let action = |args: &[&str], terminal| {
+            Cli::parse_from(["sidekick"].into_iter().chain(args.iter().copied()))
+                .action(terminal)
+                .unwrap()
+        };
+        assert!(matches!(
+            action(&[], true),
+            Action::Manage(Operation::Start)
+        ));
+        assert!(matches!(action(&[], false), Action::Run(RunMode::Tray)));
+        assert!(matches!(
+            action(&["--tray"], true),
+            Action::Run(RunMode::Tray)
+        ));
+        assert!(matches!(
+            action(&["--autostart"], true),
+            Action::Run(RunMode::Tray)
+        ));
+        assert!(matches!(
+            action(&["--headless"], false),
+            Action::Manage(Operation::Start)
+        ));
+        for flag in ["--foreground", "--autostart"] {
+            assert!(matches!(
+                action(&["--headless", flag], true),
+                Action::Run(RunMode::Foreground)
+            ));
+        }
+    }
+
+    #[test]
+    fn only_explicit_terminal_confirmation_allows_file_storage() {
+        for text in ["y\n", "Yes\n", " YES \r\n"] {
+            assert!(affirmative(text));
+        }
+        for text in [
+            "",
+            "\n",
+            "N\n",
+            "yes",
+            "ok\n",
+            "yes please\n",
+            "yesterday\n",
+        ] {
+            assert!(!affirmative(text));
+        }
+    }
 }

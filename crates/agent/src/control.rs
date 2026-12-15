@@ -293,6 +293,13 @@ pub async fn remote(
     mut observer: impl PairingObserver,
 ) -> Result<Status> {
     let pairing = matches!(request, Request::Pair { .. });
+    let can_offer_file = matches!(
+        request,
+        Request::Pair {
+            credential_store: CredentialStorage::Platform,
+            ..
+        }
+    );
     write(&mut stream, &request).await?;
     let mut prompted = false;
     let mut compared = false;
@@ -326,7 +333,7 @@ pub async fn remote(
                 timeout_seconds,
             } => {
                 ensure!(
-                    pairing && !prompted && (1..=120).contains(&timeout_seconds),
+                    can_offer_file && !prompted && (1..=120).contains(&timeout_seconds),
                     "Invalid credential storage prompt"
                 );
                 prompted = true;
@@ -369,6 +376,50 @@ mod tests {
         drop(client);
         let error = read::<Request>(&mut server).await.err().unwrap();
         assert!(error.to_string().contains("Oversized"));
+    }
+
+    #[tokio::test]
+    async fn only_the_pairing_client_can_confirm_a_file_fallback_once() {
+        let pair = |credential_store| Request::Pair {
+            url: "https://ha".into(),
+            code: String::new(),
+            credential_store,
+        };
+        for request in [
+            Request::Status,
+            pair(CredentialStorage::File),
+            pair(CredentialStorage::Platform),
+        ] {
+            let (client, mut server) = duplex(512);
+            let eligible = matches!(
+                request,
+                Request::Pair {
+                    credential_store: CredentialStorage::Platform,
+                    ..
+                }
+            );
+            let mut count = 0;
+            let exchange = async {
+                let _ = read::<Request>(&mut server).await.unwrap();
+                let prompt = || PairingEvent::FileFallback {
+                    reason: "Keychain locked".into(),
+                    timeout_seconds: 120,
+                };
+                let mut relay = Relay(&mut server);
+                assert_eq!(relay.observe(prompt()).await, eligible);
+                if eligible {
+                    assert!(!relay.observe(prompt()).await);
+                }
+            };
+            let command = remote(client, request, |event| {
+                assert!(matches!(event, PairingEvent::FileFallback { .. }));
+                count += 1;
+                std::future::ready(true)
+            });
+            let (result, ()) = tokio::join!(command, exchange);
+            assert!(result.is_err());
+            assert_eq!(count, usize::from(eligible));
+        }
     }
 
     #[tokio::test]

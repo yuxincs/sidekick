@@ -161,6 +161,11 @@ async def test_cli_cancellation_releases_claim_and_allows_retry(hass, pairing_se
         await cli.headless()
     flow_id, client = await cli.pair(hass)
     device_id = manager.pairings[flow_id].device["id"]
+    if running:
+        original_pid = (await cli.status())["pid"]
+        await cli.finish(await cli.spawn("restart"), success=False)
+        assert b"Finish or cancel pairing" in cli.output
+        assert (await cli.status())["pid"] == original_pid
     client.kill()
     await cli.finish(client, success=False)
     await eventually(lambda: flow_id not in manager.pairings)

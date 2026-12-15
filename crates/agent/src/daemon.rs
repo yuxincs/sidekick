@@ -104,9 +104,11 @@ impl Profile {
             }
             // Use the OS-authenticated control channel. A stale PID in the
             // address file is never sufficient authority to signal a process.
-            self.request(Request::Stop).await.context(
-                "Could not stop the running agent. An older version may need to be quit manually",
-            )?;
+            ensure!(
+                status.pid.is_some(),
+                "Quit the older Sidekick process manually before using daemon commands"
+            );
+            self.request(Request::Stop).await?;
             let _stopped = self.wait_for_lock("agent.lock").await?;
             if operation == Operation::Stop {
                 return open_profile(self, None)?
