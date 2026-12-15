@@ -11,9 +11,9 @@
 [![Home Assistant: 2026.2.3+](https://img.shields.io/badge/Home_Assistant-2026.2.3%2B-18bcf2?logo=homeassistant&logoColor=white)](#pair-a-computer)
 [![HACS: Custom integration](https://img.shields.io/badge/HACS-Custom_integration-41bdf5)](#pair-a-computer)
 
-A standalone desktop companion for Home Assistant on Windows, macOS, and Linux. Sidekick opens an **outbound encrypted WebSocket** to Home Assistant, pushes CPU/RAM usage, and receives permitted shutdown and speaker mute/unmute requests. Desktop machines need no LAN listener or inbound firewall exception.
+A standalone desktop companion for Home Assistant on Windows, macOS, and Linux. Sidekick opens an **outbound encrypted WebSocket** to Home Assistant, pushes CPU and RAM usage and available CPU and GPU temperatures, and receives permitted shutdown and speaker mute/unmute requests. Desktop machines need no LAN listener or inbound firewall exception.
 
-Sidekick uses a one-time pairing code and administrator approval in Home Assistant. It never needs your Home Assistant password, user access token, or refresh token. CPU, RAM, remote shutdown, and audio control start disabled and are controlled locally.
+Sidekick uses a one-time pairing code and administrator approval in Home Assistant. It never needs your Home Assistant password, user access token, or refresh token. All sensors and remote controls start disabled and are controlled locally.
 
 ## Pair a computer
 
@@ -22,9 +22,9 @@ Sidekick uses a one-time pairing code and administrator approval in Home Assista
 3. In **Settings → Devices & services → Add integration → Sidekick**, a four-group pairing code appears. It expires after five minutes.
 4. Launch Sidekick. Its first launch opens a native Connection settings window; you can also open it from the S tray/menu-bar icon. Enter your HASS HTTPS address and the pairing code.
 5. Sidekick displays a six-digit confirmation number. Return to the HASS flow, select Submit, verify the computer and matching number, check the confirmation box, and approve.
-6. The credential is saved, and Sidekick connects automatically. Enable CPU/RAM/shutdown/audio control locally in Connection settings or the tray as desired.
+6. The credential is saved, and Sidekick connects automatically. Choose what to share or allow in **Connection settings → Sharing & controls** or the tray.
 
-The HASS integration creates CPU and RAM percentage sensors, a shutdown button, a Mute switch (on means muted), and a diagnostic Connection binary sensor. Metrics/actions disabled locally are unavailable. Connection remains visible even when no metrics are exposed. A powered-off or sleeping computer is normal: CPU/RAM, shutdown, and mute controls are unavailable, Connection is off, and cached metrics are cleared without error logs or setup retries. A new connection becomes available only after a fresh valid snapshot, and manual refresh does not change offline status. Previously recorded HASS history is retained when exposure is disabled.
+The integration creates CPU and RAM usage sensors, CPU and GPU temperature sensors, a shutdown button, a Mute switch (on means muted), and a diagnostic Connection binary sensor. Metrics and actions disabled locally are unavailable. Connection remains visible even when no metrics are exposed. When the computer sleeps or powers off, Connection turns off, the other entities become unavailable, and cached metrics are cleared without error logs or setup retries. A new connection becomes available only after a fresh valid snapshot. Previously recorded history is retained when sharing is disabled.
 
 Home Assistant may be on a hostname or IP, but the certificate must match that address. Private CAs can be trusted through your OS certificate store. There is no option to disable certificate verification or pair over plaintext LAN connections. One Sidekick installation connects to one Home Assistant instance at a time.
 
@@ -38,7 +38,7 @@ The integration bundles Sidekick’s S icon in standard and high-resolution size
 | Windows 10/11 x64 | Standalone `.exe` | Save the executable in a permanent directory and run it. No installation is required. |
 | Linux x64, glibc 2.35+ | `.deb` / `.tar.gz` | Install the Debian package, or extract the tarball and run `./install.sh` for a per-user install. |
 
-The tray has Connection settings, Start at login, CPU exposure, RAM exposure, shutdown permission, audio permission, and Quit. Start at login is opt-in and uses a per-user LaunchAgent, Windows Run entry, or XDG autostart file. It starts in a desktop login session, not as a pre-login system service. On launch, settings appear only if the computer has not been paired. Paired computers start with settings hidden; use Connection settings from the tray to open them. Moving an app requires re-enabling startup from its new location. Quit stops the current process without removing the login preference.
+The tray has Connection settings, Start at login, individual sensor and control permissions, and Quit. Start at login is opt-in and uses a per-user LaunchAgent, Windows Run entry, or XDG autostart file. It starts in a desktop login session. On launch, settings appear only if the computer has not been paired. Paired computers start with settings hidden. Use Connection settings from the tray to open them. Moving an app requires re-enabling startup from its new location. Quit stops the current process without removing the login preference.
 
 Settings use a native desktop window rendered by egui/eframe, with shared Rust UI code on all three platforms. Rendering uses wgpu with Metal on macOS, DirectX 12 on Windows, and Vulkan on Linux. There is no web server, browser, or webview. Closing settings hides the window while Sidekick keeps running in the tray; Connection settings reopens it. Pairing runs asynchronously so the window stays responsive. Startup can also be configured in the window.
 
@@ -47,6 +47,20 @@ Standalone apps need no Rust or Python installation. macOS uses OS frameworks; W
 Shutdown uses Windows shutdown.exe, macOS System Events, or systemctl poweroff on Linux. It does not elevate privileges or install a privileged helper. macOS may request Automation permission; Linux requires systemd and local power-management authorization. A failed OS command reports an error to HASS. Requests expire after ten seconds and are never replayed on reconnect; severely skewed clocks are rejected. A machine may power off before its acknowledgement arrives, so HASS may report an unknown outcome.
 
 Speaker mute controls the default playback output, never the microphone or volume level. The permission also exposes its current mute state, updated through system notifications and immediately after an action. macOS uses CoreAudio property listeners; Windows uses endpoint-volume and default-device callbacks. Linux uses a persistent `pw-dump --monitor` stream with `wpctl` (PipeWire/WirePlumber), or `pactl subscribe` (PulseAudio or PipeWire's PulseAudio compatibility service). Linux needs `wpctl` plus `pw-dump`, or `pactl`. A healthy audio subscription is never polled. Subscription failures clear the mute state and retry with backoff; default-output changes reattach the native listeners. Disabling audio sharing detaches its subscription. Outputs without mute support or a working audio session appear unavailable. Audio permission defaults to off.
+
+## CPU and GPU temperatures
+
+Enable **CPU temperature** and **GPU temperature** independently of usage sharing. Settings shows each available reading in °C. Sidekick requests a fresh sample when you enable a sensor and then samples every five seconds by default. With multiple processors or GPUs, each entity reports the hottest available primary reading of its kind. Individual sensor names and hardware identifiers stay on the computer.
+
+| Platform | Where readings come from |
+| --- | --- |
+| macOS | AppleSMC core and GPU cluster sensors on Apple silicon, or supported CPU and GPU die sensors on Intel Macs. Keys vary by model and OS version. |
+| Windows | GPU temperatures from compatible WDDM drivers. CPU temperatures require a running monitor that publishes compatible WMI sensors, such as Open Hardware Monitor or a WMI-enabled version of Libre Hardware Monitor. |
+| Linux | Kernel `hwmon` sensors, recognized CPU thermal zones, and NVIDIA’s NVML library when available with the proprietary driver. |
+
+Sidekick installs no drivers and requests no extra privileges. A missing, unreadable, or disabled sensor shows **Unavailable** in Home Assistant. Other sensors keep working. Once readings return, the same entity resumes updating.
+
+Update both the desktop app and the integration, then restart Home Assistant to enable these entities on a paired computer. Existing pairings still work. Home Assistant handles unit conversion and retains measurements in History according to your Recorder settings. Sidekick stores no temperature history locally.
 
 ## Revoke, disconnect, or pair again
 
@@ -63,7 +77,7 @@ HASS generates a random 256-bit device credential using Python secrets. Only its
 
 Production device connections always use WSS, system-trusted roots, and normal hostname verification. Revocation closes active sessions; invalid credentials stop retrying until re-pairing. Incoming snapshots and action results have size, schema, and device-identity checks. Shutdown and mute/unmute are allowlisted and checked locally on every invocation. Native WebSocket libraries and TLS implement the transport; no custom cryptography is used.
 
-Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio adapters, Windows Credential Manager, and Windows console/error-dialog calls. Clippy also denies undocumented unsafe blocks: each boundary must explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
+Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio and temperature adapters, Windows Credential Manager, and Windows console/error-dialog calls. Clippy requires each unsafe block to explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
 
 ## Architecture
 
@@ -80,7 +94,8 @@ crates/agent/
   settings.rs       native settings, pairing, permissions, startup
   tray.rs           native tray and startup controls
   startup.rs        per-user OS login registration
-  metrics.rs        shared sysinfo CPU/RAM implementation
+  metrics.rs        shared CPU/RAM and temperature sampling
+  metrics/          temperature selection and native sensor adapters
   power.rs          OS-specific shutdown behind PowerControl
   audio.rs          shared audio adapter and native worker lifetime
   audio/            native callbacks and Linux event stream adapters
@@ -88,7 +103,7 @@ custom_components/sidekick/
   pairing.py        HASS HTTP views, enrollment and device sessions
   config_flow.py    pairing, confirmation, re-pairing, revocation options
   coordinator.py    incoming push state and availability
-  sensor.py         CPU/RAM entities
+  sensor.py         CPU/RAM usage and CPU/GPU temperature entities
   binary_sensor.py  connection diagnostic
   button.py         permitted shutdown requests
   switch.py         permission-aware playback mute switch
@@ -115,6 +130,8 @@ uv run pytest -q
 ```
 
 The test agent is a loopback-only test harness with deterministic metrics and harmless fake power and audio backends. Tests cover the real Rust client and HASS pairing/config-flow/entity lifecycle, TLS trust and rejection, native pairing input validation, audio permissions and state, approval failures, expired/reused codes, wrong-device credentials, reconnects, revocation, and stale actions. Audio tests cover event delivery without metrics ticks, permission changes, stale in-flight reads, device rebinding, stream failure/recovery, and Linux event filtering. No test requests a real OS shutdown, changes host audio, or modifies the user's startup settings.
+
+For a read-only temperature check, run `cargo test -p sidekick --bin sidekick native_temperatures -- --ignored --nocapture`. This checks CPU and GPU sensors separately and together without changing settings or sending readings to Home Assistant.
 
 For an opt-in GPU smoke check, run `cargo test -p sidekick --test render -- --ignored --nocapture` on a machine with a working graphics backend. It renders an egui frame into an offscreen texture without opening a window or changing settings. This check is skipped by the default test suite because CI runners may not have a GPU.
 

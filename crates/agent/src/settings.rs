@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
-use theme::{Palette, caption, card, divider, switch_row};
+use theme::{Palette, caption, card, divider, metric_row, switch_row};
 use tokio::runtime::Handle;
 use tray_icon::menu::MenuEvent;
 
@@ -303,23 +303,36 @@ impl Settings {
             ui.label(RichText::new("Sharing & controls").size(18.0).strong());
             caption(ui, "Choose what Home Assistant can see and do.", p);
             ui.add_space(12.0);
-            let mut exposure = self.agent.exposure();
-            let mut changed = switch_row(
-                ui,
-                "CPU usage",
-                "Share your processor's current usage.",
-                &mut exposure.cpu,
-                p,
-            );
-            divider(ui);
-            changed |= switch_row(
-                ui,
-                "Memory usage",
-                "Share how much RAM is in use.",
-                &mut exposure.memory,
-                p,
-            );
-            divider(ui);
+            let (mut exposure, metrics) = {
+                let snapshots = self.agent.subscribe();
+                let current = snapshots.borrow();
+                (current.exposure, current.metrics.clone())
+            };
+            let mut changed = false;
+            for (title, enabled, reading, unit) in [
+                ("CPU usage", &mut exposure.cpu, metrics.cpu_percent, "%"),
+                (
+                    "Memory usage",
+                    &mut exposure.memory,
+                    metrics.memory_percent,
+                    "%",
+                ),
+                (
+                    "CPU temperature",
+                    &mut exposure.cpu_temperature,
+                    metrics.cpu_temperature_c,
+                    " °C",
+                ),
+                (
+                    "GPU temperature",
+                    &mut exposure.gpu_temperature,
+                    metrics.gpu_temperature_c,
+                    " °C",
+                ),
+            ] {
+                changed |= metric_row(ui, title, enabled, reading, unit, p);
+                divider(ui);
+            }
             changed |= switch_row(
                 ui,
                 "Speaker mute",
@@ -328,11 +341,10 @@ impl Settings {
                 p,
             );
             if exposure.audio {
-                let muted = self.agent.subscribe().borrow().metrics.audio_muted;
                 ui.add_space(4.0);
                 caption(
                     ui,
-                    match muted {
+                    match metrics.audio_muted {
                         Some(true) => "Currently muted",
                         Some(false) => "Currently unmuted",
                         None => "Waiting for a supported audio output…",
@@ -411,6 +423,38 @@ impl Drop for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temperature_rows_hide_disabled_values_and_show_missing_readings() {
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let render = |mut enabled, reading| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(360.0);
+                metric_row(
+                    ui,
+                    "GPU temperature",
+                    &mut enabled,
+                    reading,
+                    " °C",
+                    Palette::new(false),
+                );
+            });
+            // This test inspects layout without uploading a font atlas to a GPU.
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(render(false, Some(61.25)), ["GPU temperature"]);
+        assert_eq!(render(true, None), ["GPU temperature", "Unavailable"]);
+        assert_eq!(render(true, Some(61.23)), ["GPU temperature", "61.2 °C"]);
+    }
 
     #[test]
     fn startup_window_is_visible_only_before_pairing() {

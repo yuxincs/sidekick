@@ -13,6 +13,8 @@ pub struct Tray {
     login: CheckMenuItem,
     cpu: CheckMenuItem,
     memory: CheckMenuItem,
+    cpu_temperature: CheckMenuItem,
+    gpu_temperature: CheckMenuItem,
     shutdown: CheckMenuItem,
     audio: CheckMenuItem,
     connection: MenuItem,
@@ -50,9 +52,15 @@ impl Tray {
         if let Ok(enabled) = self.startup_enabled() {
             self.login.set_checked(enabled);
         }
+        self.sync_exposure();
+    }
+
+    fn sync_exposure(&self) {
         let exposure = self.agent.exposure();
         self.cpu.set_checked(exposure.cpu);
         self.memory.set_checked(exposure.memory);
+        self.cpu_temperature.set_checked(exposure.cpu_temperature);
+        self.gpu_temperature.set_checked(exposure.gpu_temperature);
         self.shutdown.set_checked(exposure.shutdown);
         self.audio.set_checked(exposure.audio);
     }
@@ -87,40 +95,29 @@ impl Tray {
         if event.id == *ui.connection.id() {
             return Event::Settings;
         }
-        if event.id != *ui.cpu.id()
-            && event.id != *ui.memory.id()
-            && event.id != *ui.shutdown.id()
-            && event.id != *ui.audio.id()
-        {
-            return Event::None;
-        }
         let mut next = self.agent.exposure();
-        if event.id == *ui.cpu.id() {
-            next.cpu = !next.cpu;
-        }
-        if event.id == *ui.memory.id() {
-            next.memory = !next.memory;
-        }
-        if event.id == *ui.audio.id() {
-            next.audio = !next.audio;
-        }
-        if event.id == *ui.shutdown.id() {
-            next.shutdown = !next.shutdown;
-        }
+        let flag = if event.id == *ui.cpu.id() {
+            &mut next.cpu
+        } else if event.id == *ui.memory.id() {
+            &mut next.memory
+        } else if event.id == *ui.cpu_temperature.id() {
+            &mut next.cpu_temperature
+        } else if event.id == *ui.gpu_temperature.id() {
+            &mut next.gpu_temperature
+        } else if event.id == *ui.audio.id() {
+            &mut next.audio
+        } else if event.id == *ui.shutdown.id() {
+            &mut next.shutdown
+        } else {
+            return Event::None;
+        };
+        *flag = !*flag;
         if let Err(error) = self.agent.set_exposure(next) {
             ui.status.set_text(format!("Settings not saved: {error}"));
-            let old = self.agent.exposure();
-            ui.cpu.set_checked(old.cpu);
-            ui.memory.set_checked(old.memory);
-            ui.shutdown.set_checked(old.shutdown);
-            ui.audio.set_checked(old.audio);
         } else {
             ui.status.set_text("Settings saved");
-            ui.cpu.set_checked(next.cpu);
-            ui.memory.set_checked(next.memory);
-            ui.shutdown.set_checked(next.shutdown);
-            ui.audio.set_checked(next.audio);
         }
+        self.sync_exposure();
         Event::None
     }
 
@@ -137,6 +134,18 @@ impl Tray {
         let login = CheckMenuItem::new("Start at login", true, enabled, None);
         let cpu = CheckMenuItem::new("Expose CPU usage", true, exposure.cpu, None);
         let memory = CheckMenuItem::new("Expose RAM usage", true, exposure.memory, None);
+        let cpu_temperature = CheckMenuItem::new(
+            "Expose CPU temperature",
+            true,
+            exposure.cpu_temperature,
+            None,
+        );
+        let gpu_temperature = CheckMenuItem::new(
+            "Expose GPU temperature",
+            true,
+            exposure.gpu_temperature,
+            None,
+        );
         let shutdown = CheckMenuItem::new("Allow remote shutdown", true, exposure.shutdown, None);
         let audio = CheckMenuItem::new("Allow speaker mute/unmute", true, exposure.audio, None);
         let connection = MenuItem::new("Connection settings…", true, None);
@@ -147,6 +156,8 @@ impl Tray {
             &login,
             &cpu,
             &memory,
+            &cpu_temperature,
+            &gpu_temperature,
             &shutdown,
             &audio,
             &quit,
@@ -166,6 +177,8 @@ impl Tray {
             login,
             cpu,
             memory,
+            cpu_temperature,
+            gpu_temperature,
             shutdown,
             audio,
             connection,

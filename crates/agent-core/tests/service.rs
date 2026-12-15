@@ -141,6 +141,42 @@ fn late_readings_cannot_restore_a_revoked_temperature() {
     );
 }
 
+#[tokio::test]
+async fn enabling_a_sensor_requests_a_sample_before_the_next_tick() {
+    use std::time::Duration;
+    let (_dir, agent, _) = fixture();
+    let mut snapshots = agent.subscribe();
+    let worker = tokio::spawn(agent.clone().watch_metrics());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        snapshots.changed().await.unwrap();
+        agent
+            .set_exposure(Exposure {
+                cpu_temperature: true,
+                ..Exposure::default()
+            })
+            .unwrap();
+        snapshots
+            .wait_for(|s| s.metrics.cpu_temperature_c == Some(53.5))
+            .await
+            .unwrap();
+        agent
+            .set_exposure(Exposure {
+                gpu_temperature: true,
+                ..Exposure::default()
+            })
+            .unwrap();
+        snapshots
+            .wait_for(|s| {
+                s.metrics.gpu_temperature_c == Some(64.0) && s.metrics.cpu_temperature_c.is_none()
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("temperature samples should not wait for the five-second interval");
+    worker.abort();
+}
+
 #[test]
 fn local_permission_checks_and_duplicate_ids_are_authoritative() {
     let (_dir, agent, power) = fixture();

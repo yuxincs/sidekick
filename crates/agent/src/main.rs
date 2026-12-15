@@ -129,29 +129,15 @@ fn run(args: Vec<String>) -> Result<()> {
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let agent = Agent::new(
-        config.clone(),
-        path.clone(),
+        config,
+        path,
         identity,
         Box::new(metrics::HostMetrics::new()),
         Arc::new(power::HostPower),
         Arc::new(audio::HostAudio),
     );
     let audio_watcher = runtime.spawn(agent.clone().watch_audio());
-    let worker = agent.clone();
-    let sampler = runtime.spawn(async move {
-        let mut interval =
-            tokio::time::interval(Duration::from_secs(config.sample_interval_seconds));
-        loop {
-            interval.tick().await;
-            let worker = worker.clone();
-            if tokio::task::spawn_blocking(move || worker.refresh())
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    let sampler = runtime.spawn(agent.clone().watch_metrics());
     let connector = host_agent_core::connection::Connector::new(
         agent.clone(),
         credentials::store(config_dir.clone()),

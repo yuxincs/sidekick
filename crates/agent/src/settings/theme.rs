@@ -126,17 +126,52 @@ pub(super) fn switch_row(
     value: &mut bool,
     p: Palette,
 ) -> bool {
+    labeled_switch(ui, title, value, p, |ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.label(RichText::new(title).strong());
+        caption(ui, description, p);
+    })
+}
+
+pub(super) fn metric_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    enabled: &mut bool,
+    reading: Option<f32>,
+    unit: &str,
+    p: Palette,
+) -> bool {
+    let visible = *enabled;
+    labeled_switch(ui, title, enabled, p, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong());
+            if visible {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(value) = reading {
+                        ui.label(RichText::new(format!("{value:.1}{unit}")).monospace());
+                    } else {
+                        caption(ui, "Unavailable", p);
+                    }
+                });
+            }
+        });
+    })
+}
+
+fn labeled_switch(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &mut bool,
+    p: Palette,
+    label: impl FnOnce(&mut egui::Ui),
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let text_width = (ui.available_width() - 58.0).max(0.0);
         ui.allocate_ui_with_layout(
             egui::vec2(text_width, 0.0),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.label(RichText::new(title).strong());
-                caption(ui, description, p);
-            },
+            label,
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (rect, mut response) =

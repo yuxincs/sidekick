@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 pub trait MetricsProvider: Send {
     fn sample(&mut self, exposure: Exposure) -> Metrics;
@@ -42,6 +42,7 @@ pub struct Agent {
     power: Arc<dyn PowerControl>,
     audio: Arc<dyn AudioControl>,
     updates: watch::Sender<Snapshot>,
+    sample_requested: Notify,
     audio_policy: watch::Sender<u64>,
 }
 
@@ -77,6 +78,7 @@ impl Agent {
             power,
             audio,
             updates,
+            sample_requested: Notify::new(),
             audio_policy,
         })
     }
@@ -116,17 +118,46 @@ impl Agent {
         let mut next = inner.config.clone();
         next.exposure = exposure;
         next.save(&self.config_path)?;
-        let audio_changed = inner.config.exposure.audio != exposure.audio;
+        let previous = inner.config.exposure;
         inner.config = next;
         inner.exposure_generation = inner.exposure_generation.wrapping_add(1);
         // Remove revoked values from the cache without interrupting unrelated sensors.
         inner.metrics.apply_exposure(exposure);
-        if audio_changed {
+        if previous.audio != exposure.audio {
             inner.audio_generation = inner.audio_generation.wrapping_add(1);
             self.audio_policy.send_replace(inner.audio_generation);
         }
         self.publish(&inner);
+        if (exposure.cpu && !previous.cpu)
+            || (exposure.memory && !previous.memory)
+            || (exposure.cpu_temperature && !previous.cpu_temperature)
+            || (exposure.gpu_temperature && !previous.gpu_temperature)
+        {
+            self.sample_requested.notify_one();
+        }
         Ok(())
+    }
+
+    /// Sample immediately on startup and when a sensor is enabled. Avoid
+    /// replaying missed intervals after a system sleep or slow driver call.
+    pub async fn watch_metrics(self: Arc<Self>) {
+        use tokio::time::{Duration, MissedTickBehavior, interval};
+        let seconds = self.inner.lock().unwrap().config.sample_interval_seconds;
+        let mut timer = interval(Duration::from_secs(seconds));
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = timer.tick() => {}
+                _ = self.sample_requested.notified() => timer.reset(),
+            }
+            let worker = self.clone();
+            if tokio::task::spawn_blocking(move || worker.refresh())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     pub fn refresh(&self) {
