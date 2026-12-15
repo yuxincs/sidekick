@@ -52,38 +52,46 @@ Enter the code at the hidden prompt. Compare the six digits printed in the termi
 sidekick config set --cpu on --memory on --interval 5
 sidekick config set --cpu-temperature on --gpu-temperature on
 sidekick config set --audio off --shutdown off
+sidekick start
 sidekick status --json
-sidekick --headless
 ```
 
 Each `config set` saves the supplied options together and leaves all others unchanged. Use `on` or `off` for permissions and 1–3600 seconds for `--interval`. Audio includes mute state and control. Shutdown grants permission for future Home Assistant requests. All permissions default to off.
 
+In a terminal or SSH session, running `sidekick` starts a background daemon and returns when the local control channel is ready. You can close the terminal. Pairing and connecting to Home Assistant are separate from starting the process. Opening the desktop app still launches the tray.
+
 | Command | Effect |
 | --- | --- |
-| `sidekick status` or `sidekick config show` | Show pairing, connection, settings, and any live readings. Add `--json` to any configuration command for machine-readable output. |
-| `sidekick --headless` | Run in the foreground without the tray or settings window. Stop with Ctrl+C. |
+| `sidekick start` or `sidekick --headless` | Start the daemon or show the running headless agent’s status. |
+| `sidekick status` or `sidekick config show` | Show the process ID, pairing, credential store, connection, settings and live readings. |
+| `sidekick restart` | Stop the headless agent, wait for it to release the profile, then start a daemon using this executable. If stopped, just start it. |
+| `sidekick stop` | Stop the headless agent for this profile. Keep the pairing, settings and login preference. |
+| `sidekick --foreground` | Run without a tray and stay attached for a service manager or debugging. Ctrl+C stops it. |
+| `sidekick --tray` | Open the desktop app from a terminal. Stop the daemon first if it owns this profile. |
 | `sidekick startup` | Show the current user’s login mode for this profile. |
-| `sidekick startup headless` | Start without the tray at the next desktop login. Use `startup tray` for the tray or `startup off` to disable it. |
+| `sidekick startup headless` | Start without a tray at the next desktop login. Use `startup tray` for the tray or `startup off` to disable it. |
 | `sidekick disconnect` | Clear local pairing and delete the saved credential. [Revoke the pairing](#revoke-disconnect-or-pair-again) in Home Assistant if it is no longer needed. |
 
-The tray and headless modes apply CLI changes immediately through a local Unix socket or Windows named pipe restricted to the same OS account. No inbound network port is opened. When Sidekick is stopped, commands save settings and exit. Start it with `sidekick` or `sidekick --headless` to keep sending updates. Use `sidekick --help` and `sidekick config set --help` for details.
+Add `--json` to lifecycle and configuration commands for machine-readable status. The tray and headless modes apply CLI changes immediately over a local Unix socket or Windows named pipe restricted to the same OS account. No inbound network port is opened. When Sidekick is stopped, configuration commands save settings and exit. To switch from tray to daemon, choose **Quit** in the tray first. Finish or cancel any pairing in progress before stopping or restarting.
 
-To isolate a profile, pass `--config-dir PATH` on every invocation, including startup registration. For example, `sidekick --config-dir ~/sidekick-server startup headless` records that directory for future logins. Only one profile can start automatically per user. Login registration requires a desktop login session. On a server without one, run `sidekick --headless` under the same account using your service manager. OS credential stores and audio devices must be accessible to that account.
+Use `--config-dir PATH` on every invocation to isolate a profile, including startup registration. For example, `sidekick --config-dir ~/sidekick-server startup headless` records that directory for future logins. Only one profile can start automatically per user. Login registration requires a desktop login session. On a server managed by a service supervisor, use `sidekick --foreground`. OS credential stores and audio devices must be accessible to that account.
 
 ### Pairing a Mac over SSH
 
-macOS uses Keychain by default. If it is locked, run `security unlock-keychain` in the same SSH session and enter the password at the macOS prompt. Sidekick checks the lock state before sending a code to Home Assistant. If a previous attempt already reached approval, get a new code. See [Apple’s guidance on SSH and Keychain access](https://developer.apple.com/forums/thread/724013).
+Sidekick tries **macOS Keychain** first. If Keychain is locked before pairing or rejects the save after approval, Sidekick asks whether to use an unencrypted file. The prompt appears in the terminal or settings window that started pairing, even if the daemon is already running. Choose **Use file** or type `yes` to accept. Pressing Enter, closing the prompt, or letting it expire declines. No file is created without consent.
 
-For a Mac that needs to run without an unlocked login Keychain, you can explicitly choose a file during pairing.
+To keep using Keychain, run `security unlock-keychain` in the SSH session and enter the password at the macOS prompt. Sidekick checks the lock state before submitting the code. If the previous attempt reached Home Assistant approval, get a fresh code. See [Apple’s guidance on SSH and Keychain access](https://developer.apple.com/forums/thread/724013).
+
+Piped or unattended pairing cannot confirm a fallback. To opt into file storage explicitly, use the following commands.
 
 ```sh
 sidekick pair https://ha.example.com:8123 --credential-store file
-sidekick --headless
+sidekick start
 ```
 
-**File storage saves the device token unencrypted on disk.** The credentials directory is private to your account (`0700`) and the token file is owner-readable and writable (`0600`). Protect the profile and its backups. Sidekick never switches to files automatically after a Keychain error.
+**File storage saves the device token unencrypted on disk.** The credentials directory is private to your account (`0700`) and the token file is owner-readable and writable (`0600`). Protect the profile and its backups.
 
-The pairing remembers its storage choice. Check it with `sidekick status`. To return to Keychain, use **Reconfigure** in Home Assistant and pair again with `--credential-store keychain` while the Keychain is unlocked.
+The pairing remembers its storage choice across restarts. Check it with `sidekick status`. A locked Keychain during reconnect never triggers a switch to file storage. To change stores, use **Reconfigure** in Home Assistant and pair again. To return to Keychain, make sure it’s unlocked and run the normal pairing command.
 
 ## Desktop apps and startup
 
@@ -146,9 +154,10 @@ crates/agent-core/
   protocol.rs       snapshot and action DTOs
 crates/agent/
   cli.rs            commands, hidden pairing prompt and status output
-  control.rs        configuration requests for stopped and running profiles
+  daemon.rs         per-profile startup, readiness, restart and shutdown
+  control.rs        live configuration, pairing prompts and local control
   control/          same-user Unix socket and Windows named pipe adapters
-  credentials.rs    Keychain / Credential Manager / Linux fallback
+  credentials.rs    Keychain, Credential Manager and private file storage
   settings.rs       native settings, pairing, permissions, startup
   tray.rs           native tray and startup controls
   startup.rs        per-user OS login registration
@@ -187,7 +196,7 @@ uv run ruff format --check custom_components tests scripts
 uv run pytest -q
 ```
 
-CLI tests exercise offline and live configuration, concurrent edits, login modes, cancellation, and TLS verification in temporary profiles. On macOS and Linux, the tests pair with private temporary credential files, verify permissions, roll back failed re-pairing, and reconnect from a fresh headless process.
+CLI tests exercise daemon startup and restart, concurrent commands, isolated profiles, login modes, pairing cancellation, consent prompts and TLS verification. On macOS and Linux, the tests pair with private temporary credential files, verify permissions, roll back failed re-pairing, and reconnect from a fresh headless process.
 
 The test agent is a loopback-only test harness with deterministic metrics and harmless fake power and audio backends. Tests cover the real Rust client and HASS pairing/config-flow/entity lifecycle, TLS trust and rejection, native pairing input validation, audio permissions and state, approval failures, expired/reused codes, wrong-device credentials, reconnects, revocation, and stale actions. Audio tests cover event delivery without metrics ticks, permission changes, stale in-flight reads, device rebinding, stream failure/recovery, and Linux event filtering. No test requests a real OS shutdown, changes host audio, or modifies the user's startup settings.
 
@@ -197,7 +206,7 @@ For an opt-in GPU smoke check, run `cargo test -p sidekick --test render -- --ig
 
 For a read-only native audio check, run `cargo run -p sidekick --example audio_watch -- 30` and change mute using your keyboard or system settings. It prints subscription updates and detaches after 30 seconds; it never changes audio itself.
 
-Run `cargo run -p sidekick` for the tray or `cargo run -p sidekick -- --help` for [command-line setup](#command-line-and-headless-setup). The release workflow builds native desktop packages on macOS, Windows, and Linux. Package generation uses Python 3.11+: `uv run python scripts/package.py --platform macos --arch aarch64 --binary target/release/sidekick`. Universal macOS builds additionally take `--arch universal --second-binary <intel-binary>`; Linux packaging needs dpkg-deb. Windows packaging copies the standalone executable and includes the license as a separate release asset. Outputs, integration ZIP, licenses, and checksums are in dist/.
+Run `cargo run -p sidekick -- --tray` for the tray or `cargo run -p sidekick -- --help` for [command-line setup](#command-line-and-headless-setup). The release workflow builds native desktop packages on macOS, Windows, and Linux. Package generation uses Python 3.11+: `uv run python scripts/package.py --platform macos --arch aarch64 --binary target/release/sidekick`. Universal macOS builds additionally take `--arch universal --second-binary <intel-binary>`; Linux packaging needs dpkg-deb. Windows packaging copies the standalone executable and includes the license as a separate release asset. Outputs, integration ZIP, licenses, and checksums are in dist/.
 
 Local macOS apps are ad-hoc signed; public distribution requires Developer ID signing/notarization. The packager supports `--sign-identity` and `--notary-profile`. Windows executables are unsigned until signed with your certificate. Pushing a version tag such as `v0.2.4` publishes a GitHub release after all platform package builds succeed. The tag must match the workspace version in `Cargo.toml`. Release notes list commit messages since the nearest reachable version tag, with commit and comparison links; the first release includes the full history. Tags with a prerelease suffix are marked as prereleases. Desktop downloads, the Home Assistant integration ZIP, licenses, and checksums are attached. Manual workflow runs build artifacts without publishing a release. Native GUI/startup and real shutdown/audio acceptance still require each target OS.
 
