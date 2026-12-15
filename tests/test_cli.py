@@ -226,9 +226,11 @@ async def test_cli_approval_live_settings_and_disconnect(hass, pairing_server, c
             await cli.headless()
         await eventually(lambda: entry.runtime_data.connected, timeout=10)
         await cli.run("config", "set", "--memory", "on", "--interval", "1")
-        await eventually(lambda: "memory_percent" in entry.runtime_data.data["metrics"])
+        await eventually(lambda: "memory_bytes" in entry.runtime_data.data["metrics"])
         status = await cli.status()
-        assert status["connection"] == "connected" and "memory_percent" in status["metrics"]
+        assert status["connection"] == "connected" and type(status["metrics"]["memory_bytes"]) is int
+        assert status["metrics"]["memory_bytes"] > 0 and "memory_percent" not in status["metrics"]
+        assert re.search(rb"Memory usage\s+on\s+\d+\.\d{2} GB", await cli.run("status"))
         assert status["exposure"]["memory"] and status["sample_interval_seconds"] == 1
         await check_relaunch(hass, cli, entry, status, restart=running)
         assert digest(await asyncio.to_thread(credential.read_text)) == entry.data["token_hash"]
@@ -241,8 +243,9 @@ async def test_cli_approval_live_settings_and_disconnect(hass, pairing_server, c
 
 
 async def check_relaunch(hass, cli, entry, previous, *, restart):
-    sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_memory_percent")
+    sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_memory_bytes")
     assert sensor and hass.states.get(sensor).state != "unavailable"
+    assert hass.states.get(sensor).attributes["unit_of_measurement"] == "GB"
     session = entry.runtime_data.client
     if restart:
         current = await cli.headless("restart")
@@ -261,7 +264,7 @@ async def check_relaunch(hass, cli, entry, previous, *, restart):
         lambda: (
             entry.runtime_data.connected
             and entry.runtime_data.client is not session
-            and "memory_percent" in entry.runtime_data.data["metrics"]
+            and "memory_bytes" in entry.runtime_data.data["metrics"]
             and hass.states.get(sensor).state != "unavailable"
         ),
         timeout=10,

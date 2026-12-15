@@ -76,7 +76,7 @@ async def test_disconnects_are_quiet_and_recovery_waits_for_fresh_data(hass, pai
         await ws.send_json(data)
         await eventually(lambda: hass.states.get(CPU).state == str(value))
         assert hass.states.get(CONNECTION).state == "on"
-        assert hass.states.get(RAM).state == "61.0"
+        assert float(hass.states.get(RAM).state) == pytest.approx(6.1)
         assert hass.states.get(CPU_TEMP).state == str(value)
         assert hass.states.get(GPU_TEMP).state == "65.5"
         assert hass.states.get(SHUTDOWN).state != "unavailable"
@@ -88,6 +88,76 @@ async def test_disconnects_are_quiet_and_recovery_waits_for_fresh_data(hass, pai
         await entry.runtime_data.async_refresh()
         assert unavailable(hass) and not entry.runtime_data.connected
     assert_no_connection_errors(caplog)
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_ram_suggests_decimal_gb_and_preserves_bytes_for_other_units(hass, pairing_server, http_client):
+    _, server = pairing_server
+    flow, code = await begin(hass)
+    pending, _ = await claim(http_client, server, code)
+    entry, token = await approve(hass, flow, pending)
+    ws = await session(http_client, server, token)
+    registry = er.async_get(hass)
+    assert registry.async_get(RAM).unique_id == f"{DEVICE_ID}_memory_bytes"
+
+    data = make_snapshot()
+    await ws.send_json(data)
+    await eventually(lambda: hass.states.get(RAM).state != "unavailable")
+    ram = hass.states.get(RAM)
+    assert float(ram.state) == pytest.approx(6.1)
+    assert ram.attributes["device_class"] == "data_size"
+    assert ram.attributes["state_class"] == "measurement"
+    assert ram.attributes["unit_of_measurement"] == "GB"
+    assert registry.async_get(RAM).options["sensor"]["suggested_display_precision"] == 2
+    assert hass.states.get(CPU).attributes["unit_of_measurement"] == "%"
+
+    # Home Assistant can select another unit without losing any bytes in the agent.
+    registry.async_update_entity_options(RAM, "sensor", {"unit_of_measurement": "B"})
+    await hass.async_block_till_done()
+    data["data"]["metrics"]["memory_bytes"] = 6_100_000_123
+    await ws.send_json(data)
+    await eventually(lambda: hass.states.get(RAM).state == "6100000123")
+    assert hass.states.get(RAM).attributes["unit_of_measurement"] == "B"
+
+    del data["data"]["metrics"]["memory_bytes"]
+    data["data"]["metrics"]["memory_percent"] = 61.0
+    await ws.send_json(data)
+    await eventually(lambda: hass.states.get(RAM).state == "unavailable")
+    assert entry.runtime_data.data["metrics"] == {"cpu_percent": 42.0}
+    assert hass.states.get(CONNECTION).state == "on"
+    data["data"]["metrics"]["memory_bytes"] = 0
+    await ws.send_json(data)
+    await eventually(lambda: hass.states.get(RAM).state == "0")
+    await ws.close()
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_ram_byte_sensor_does_not_reuse_percentage_history(hass, pairing_server):
+    device = make_snapshot()["data"]["device"]
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=device["name"],
+        unique_id=DEVICE_ID,
+        version=2,
+        data={"device": device, "token_hash": pairing.digest("secret")},
+    )
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    old = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{DEVICE_ID}_memory_percent",
+        config_entry=entry,
+        suggested_object_id="test_desktop_ram_usage",
+        unit_of_measurement="%",
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert registry.async_get(RAM).unique_id == old.unique_id
+    assert registry.async_get(RAM).unit_of_measurement == "%"
+    new = registry.async_get_entity_id("sensor", DOMAIN, f"{DEVICE_ID}_memory_bytes")
+    assert new == "sensor.test_desktop_ram_used"
+    assert registry.async_get(new).unit_of_measurement == "GB"
     await hass.config_entries.async_unload(entry.entry_id)
 
 

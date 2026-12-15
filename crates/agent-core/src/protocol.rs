@@ -16,7 +16,7 @@ pub struct Metrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_percent: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory_percent: Option<f32>,
+    pub memory_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_temperature_c: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,7 +36,7 @@ impl Metrics {
             self.cpu_percent = None;
         }
         if !exposure.memory {
-            self.memory_percent = None;
+            self.memory_bytes = None;
         }
         self.cpu_temperature_c = self
             .cpu_temperature_c

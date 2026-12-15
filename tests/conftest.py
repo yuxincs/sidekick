@@ -11,7 +11,7 @@ def make_snapshot(**exposure):
             "protocol": 1,
             "device": {"id": DEVICE_ID, "name": "Test desktop", "os": "test", "version": "0.2.0"},
             "exposure": {"cpu": True, "memory": True, "shutdown": False, **exposure},
-            "metrics": {"cpu_percent": 42.0, "memory_percent": 61.0},
+            "metrics": {"cpu_percent": 42.0, "memory_bytes": 6_100_000_000},
         },
     }
 

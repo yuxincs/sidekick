@@ -1,7 +1,26 @@
 mod temperature;
 
 use host_agent_core::{config::Exposure, protocol::Metrics, service::MetricsProvider};
+use std::fmt;
 use sysinfo::System;
+
+/// Format readings for the terminal and desktop without rounding the raw metrics.
+#[derive(Clone, Copy)]
+pub enum Reading {
+    Percent(f32),
+    Bytes(u64),
+    Celsius(f32),
+}
+
+impl fmt::Display for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Percent(value) => write!(f, "{value:.1}%"),
+            Self::Bytes(bytes) => write!(f, "{:.2} GB", *bytes as f64 / 1_000_000_000.0),
+            Self::Celsius(value) => write!(f, "{value:.1} °C"),
+        }
+    }
+}
 
 pub struct HostMetrics {
     system: System,
@@ -31,10 +50,8 @@ impl MetricsProvider for HostMetrics {
         }
         if exposure.memory {
             self.system.refresh_memory();
-            let total = self.system.total_memory();
-            if total > 0 {
-                metrics.memory_percent =
-                    Some(100.0 * self.system.used_memory() as f32 / total as f32);
+            if self.system.total_memory() > 0 {
+                metrics.memory_bytes = Some(self.system.used_memory());
             }
         }
         temperature::sample(exposure, &mut metrics);
@@ -50,13 +67,13 @@ mod tests {
         let mut provider = HostMetrics::new();
         let data = provider.sample(Exposure::default());
         assert!(data.cpu_percent.is_none());
-        assert!(data.memory_percent.is_none());
+        assert!(data.memory_bytes.is_none());
         assert!(data.cpu_temperature_c.is_none());
         assert!(data.gpu_temperature_c.is_none());
         assert!(provider.system.cpus().is_empty());
     }
     #[test]
-    fn cpu_is_warmed_up_and_ram_is_a_percentage() {
+    fn cpu_is_warmed_up_and_ram_is_reported_in_bytes() {
         let mut provider = HostMetrics::new();
         let enabled = Exposure {
             cpu: true,
@@ -66,7 +83,7 @@ mod tests {
         };
         let data = provider.sample(enabled);
         assert!(data.cpu_percent.is_none());
-        assert!((0.0..=100.0).contains(&data.memory_percent.unwrap()));
+        assert_eq!(data.memory_bytes, Some(provider.system.used_memory()));
         std::thread::sleep(
             sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + std::time::Duration::from_millis(10),
         );

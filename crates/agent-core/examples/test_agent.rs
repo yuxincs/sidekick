@@ -12,7 +12,7 @@ impl MetricsProvider for MetricsStub {
     fn sample(&mut self, _: Exposure) -> Metrics {
         Metrics {
             cpu_percent: Some(42.0),
-            memory_percent: Some(61.0),
+            memory_bytes: Some(6_100_000_000),
             cpu_temperature_c: Some(53.5),
             gpu_temperature_c: Some(64.0),
             ..Metrics::default()

@@ -8,6 +8,23 @@ def test_disabled_values_are_discarded():
     assert data["metrics"] == {}
 
 
+@pytest.mark.parametrize("value", [0, 6_100_000_123, 2**64 - 1])
+def test_ram_preserves_exact_unsigned_byte_counts(value):
+    message = make_snapshot(cpu=False)
+    message["data"]["metrics"].update(memory_bytes=value, memory_percent=61.0)
+    assert snapshot(message)["metrics"] == {"memory_bytes": value}
+
+
+@pytest.mark.parametrize("value", [True, False, -1, 1.0, 1.5, "1024", 2**64, float("nan"), float("inf")])
+def test_ram_rejects_invalid_byte_counts_only_when_shared(value):
+    message = make_snapshot()
+    message["data"]["metrics"]["memory_bytes"] = value
+    with pytest.raises(AgentError):
+        snapshot(message)
+    message["data"]["exposure"]["memory"] = False
+    assert snapshot(message)["metrics"] == {"cpu_percent": 42.0}
+
+
 @pytest.mark.parametrize(
     "mutate",
     [

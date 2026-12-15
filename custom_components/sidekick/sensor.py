@@ -1,15 +1,20 @@
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
-from homeassistant.const import PERCENTAGE, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, UnitOfInformation, UnitOfTemperature
+from homeassistant.helpers import entity_registry as er
 
+from .const import DOMAIN
 from .entity import AgentEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = entry.runtime_data
+    # Keep percentage history and thresholds separate from the new data-size sensor.
+    legacy_ram = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_memory_percent")
+    ram_name = "RAM used" if legacy_ram else "RAM usage"
     async_add_entities(
         [
-            UsageSensor(coordinator, "cpu", "cpu_percent", "CPU usage", "mdi:cpu-64-bit"),
-            UsageSensor(coordinator, "memory", "memory_percent", "RAM usage", "mdi:memory"),
+            CpuUsageSensor(coordinator, "cpu", "cpu_percent", "CPU usage", "mdi:cpu-64-bit"),
+            MemorySensor(coordinator, "memory", "memory_bytes", ram_name, "mdi:memory"),
             TemperatureSensor(coordinator, "cpu_temperature", "cpu_temperature_c", "CPU temperature"),
             TemperatureSensor(coordinator, "gpu_temperature", "gpu_temperature_c", "GPU temperature"),
         ]
@@ -39,15 +44,24 @@ class MetricSensor(AgentEntity, SensorEntity):
         return data["metrics"].get(self._metric)
 
 
-class UsageSensor(MetricSensor):
+class CpuUsageSensor(MetricSensor):
     _attr_native_unit_of_measurement = PERCENTAGE
 
 
-class TemperatureSensor(MetricSensor):
-    _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
-    _attr_suggested_display_precision = 1
-
+class OptionalMetricSensor(MetricSensor):
     @property
     def available(self):
         return super().available and self.coordinator.data["metrics"].get(self._metric) is not None
+
+
+class MemorySensor(OptionalMetricSensor):
+    _attr_device_class = SensorDeviceClass.DATA_SIZE
+    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
+    _attr_suggested_unit_of_measurement = UnitOfInformation.GIGABYTES
+    _attr_suggested_display_precision = 2
+
+
+class TemperatureSensor(OptionalMetricSensor):
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_suggested_display_precision = 1

@@ -1,7 +1,10 @@
 //! Shared native desktop UI. No HTTP listener, webview, or browser process.
 mod theme;
 
-use crate::tray::{Event, Tray};
+use crate::{
+    metrics::Reading,
+    tray::{Event, Tray},
+};
 use anyhow::Result;
 use eframe::egui::{self, RichText, ViewportCommand};
 use host_agent_core::{
@@ -443,28 +446,29 @@ impl Settings {
             };
             let original = exposure;
             let mut changed = false;
-            for (title, enabled, reading, unit) in [
-                ("CPU usage", &mut exposure.cpu, metrics.cpu_percent, "%"),
+            for (title, enabled, reading) in [
+                (
+                    "CPU usage",
+                    &mut exposure.cpu,
+                    metrics.cpu_percent.map(Reading::Percent),
+                ),
                 (
                     "Memory usage",
                     &mut exposure.memory,
-                    metrics.memory_percent,
-                    "%",
+                    metrics.memory_bytes.map(Reading::Bytes),
                 ),
                 (
                     "CPU temperature",
                     &mut exposure.cpu_temperature,
-                    metrics.cpu_temperature_c,
-                    " °C",
+                    metrics.cpu_temperature_c.map(Reading::Celsius),
                 ),
                 (
                     "GPU temperature",
                     &mut exposure.gpu_temperature,
-                    metrics.gpu_temperature_c,
-                    " °C",
+                    metrics.gpu_temperature_c.map(Reading::Celsius),
                 ),
             ] {
-                changed |= metric_row(ui, title, enabled, reading, unit, p);
+                changed |= metric_row(ui, title, enabled, reading, p);
                 divider(ui);
             }
             changed |= switch_row(
@@ -601,20 +605,13 @@ mod tests {
     }
 
     #[test]
-    fn temperature_rows_hide_disabled_values_and_show_missing_readings() {
+    fn metric_rows_hide_disabled_values_and_display_their_units() {
         let ctx = egui::Context::default();
         theme::configure(&ctx);
-        let render = |mut enabled, reading| {
+        let render = |title, mut enabled, reading| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(360.0);
-                metric_row(
-                    ui,
-                    "GPU temperature",
-                    &mut enabled,
-                    reading,
-                    " °C",
-                    Palette::new(false),
-                );
+                metric_row(ui, title, &mut enabled, reading, Palette::new(false));
             });
             // This test inspects layout without uploading a font atlas to a GPU.
             output.textures_delta.clear();
@@ -627,9 +624,23 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(render(false, Some(61.25)), ["GPU temperature"]);
-        assert_eq!(render(true, None), ["GPU temperature", "Unavailable"]);
-        assert_eq!(render(true, Some(61.23)), ["GPU temperature", "61.2 °C"]);
+        let gpu = "GPU temperature";
+        assert_eq!(render(gpu, false, Some(Reading::Celsius(61.25))), [gpu]);
+        assert_eq!(render(gpu, true, None), [gpu, "Unavailable"]);
+        assert_eq!(
+            render(gpu, true, Some(Reading::Celsius(61.23))),
+            [gpu, "61.2 °C"]
+        );
+        let ram = "Memory usage";
+        assert_eq!(
+            render(ram, true, Some(Reading::Bytes(6_100_000_123))),
+            [ram, "6.10 GB"]
+        );
+        let cpu = "CPU usage";
+        assert_eq!(
+            render(cpu, true, Some(Reading::Percent(42.0))),
+            [cpu, "42.0%"]
+        );
     }
 
     #[test]

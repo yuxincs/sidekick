@@ -14,7 +14,7 @@ impl MetricsProvider for Samples {
     fn sample(&mut self, _: Exposure) -> Metrics {
         Metrics {
             cpu_percent: Some(42.0),
-            memory_percent: Some(61.0),
+            memory_bytes: Some(6_100_000_123),
             cpu_temperature_c: Some(53.5),
             gpu_temperature_c: Some(64.0),
             ..Metrics::default()
@@ -64,6 +64,26 @@ fn disabled_metrics_are_filtered_even_for_a_misbehaving_provider() {
     assert_eq!(agent.subscribe().borrow().metrics.cpu_percent, Some(42.0));
     agent.set_exposure(Exposure::default()).unwrap();
     assert!(agent.subscribe().borrow().metrics.cpu_percent.is_none());
+}
+#[test]
+fn ram_is_an_exact_byte_count_only_while_shared() {
+    let (_dir, agent, _) = fixture();
+    let metrics = || serde_json::to_value(&agent.subscribe().borrow().metrics).unwrap();
+    agent.refresh();
+    assert_eq!(metrics(), serde_json::json!({}));
+    agent
+        .set_exposure(Exposure {
+            memory: true,
+            ..Exposure::default()
+        })
+        .unwrap();
+    agent.refresh();
+    assert_eq!(
+        metrics(),
+        serde_json::json!({"memory_bytes": 6_100_000_123_u64})
+    );
+    agent.set_exposure(Exposure::default()).unwrap();
+    assert_eq!(metrics(), serde_json::json!({}));
 }
 #[test]
 fn temperatures_are_private_independent_and_cleared_on_revocation() {

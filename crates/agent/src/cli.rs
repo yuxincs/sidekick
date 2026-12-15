@@ -1,5 +1,6 @@
 use crate::{
     control::{Request, Status},
+    metrics::Reading,
     startup::StartupMode,
 };
 use anyhow::{Context, Result, ensure};
@@ -116,7 +117,7 @@ pub struct Changes {
     /// Expose CPU usage
     #[arg(long, value_parser = toggle, value_name = "on|off")]
     cpu: Option<bool>,
-    /// Expose RAM usage
+    /// Expose used RAM in bytes
     #[arg(long, visible_alias = "ram", value_parser = toggle, value_name = "on|off")]
     memory: Option<bool>,
     /// Expose CPU temperature when available
@@ -337,25 +338,21 @@ pub fn print_status(s: &Status, json: bool) -> Result<()> {
     println!("Sample interval  {} s", s.sample_interval_seconds);
     let e = s.exposure;
     let m = &s.metrics;
-    for (label, enabled, reading, unit) in [
-        ("CPU usage", e.cpu, m.cpu_percent, "%"),
-        ("Memory usage", e.memory, m.memory_percent, "%"),
+    for (label, enabled, reading) in [
+        ("CPU usage", e.cpu, m.cpu_percent.map(Reading::Percent)),
+        ("Memory usage", e.memory, m.memory_bytes.map(Reading::Bytes)),
         (
             "CPU temperature",
             e.cpu_temperature,
-            m.cpu_temperature_c,
-            " °C",
+            m.cpu_temperature_c.map(Reading::Celsius),
         ),
         (
             "GPU temperature",
             e.gpu_temperature,
-            m.gpu_temperature_c,
-            " °C",
+            m.gpu_temperature_c.map(Reading::Celsius),
         ),
     ] {
-        let value = reading
-            .map(|n| format!("  {n:.1}{unit}"))
-            .unwrap_or_default();
+        let value = reading.map(|n| format!("  {n}")).unwrap_or_default();
         println!("{label:<17}{}{value}", on_off(enabled));
     }
     let mute = match m.audio_muted {

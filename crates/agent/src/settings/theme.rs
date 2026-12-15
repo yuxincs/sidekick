@@ -137,8 +137,7 @@ pub(super) fn metric_row(
     ui: &mut egui::Ui,
     title: &str,
     enabled: &mut bool,
-    reading: Option<f32>,
-    unit: &str,
+    reading: Option<crate::metrics::Reading>,
     p: Palette,
 ) -> bool {
     let visible = *enabled;
@@ -148,7 +147,7 @@ pub(super) fn metric_row(
             if visible {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(value) = reading {
-                        ui.label(RichText::new(format!("{value:.1}{unit}")).monospace());
+                        ui.label(RichText::new(value.to_string()).monospace());
                     } else {
                         caption(ui, "Unavailable", p);
                     }

@@ -41,12 +41,17 @@ def snapshot(message: Any) -> dict[str, Any]:
             if type(exposure.setdefault(policy, False)) is not bool:
                 raise ValueError
         metrics = {}
-        for policy, key in (("cpu", "cpu_percent"), ("memory", "memory_percent")):
-            value = data["metrics"].get(key)
-            if exposure[policy] and value is not None:
-                if type(value) not in (int, float) or not 0 <= value <= 100:
-                    raise ValueError
-                metrics[key] = value
+        cpu = data["metrics"].get("cpu_percent")
+        if exposure["cpu"] and cpu is not None:
+            if type(cpu) not in (int, float) or not 0 <= cpu <= 100:
+                raise ValueError
+            metrics["cpu_percent"] = cpu
+        # A percentage from an older agent cannot be converted without total RAM.
+        memory = data["metrics"].get("memory_bytes")
+        if exposure["memory"] and memory is not None:
+            if type(memory) is not int or not 0 <= memory < 2**64:
+                raise ValueError
+            metrics["memory_bytes"] = memory
         for policy in TEMPERATURE_POLICIES:
             key = f"{policy}_c"
             value = data["metrics"].get(key)
