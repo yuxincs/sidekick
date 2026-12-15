@@ -1,7 +1,7 @@
 //! Explicit loopback test client. Power control is a harmless fake on every OS.
 use host_agent_core::{
     config::{Config, Exposure},
-    connection::Connector,
+    connection::{Connector, CredentialStores},
     credentials::FileCredentials,
     protocol::{Identity, Metrics},
     service::{Agent, AudioControl, MetricsProvider, PowerControl},
@@ -59,7 +59,10 @@ async fn main() -> anyhow::Result<()> {
     agent.refresh();
     let connector = Connector::new(
         agent.clone(),
-        Arc::new(FileCredentials(directory.path().join("credentials"))),
+        CredentialStores {
+            platform: Arc::new(FileCredentials(directory.path().join("credentials"))),
+            file: None,
+        },
         true,
     );
     let status = connector.clone();

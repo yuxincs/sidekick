@@ -1,6 +1,6 @@
 use host_agent_core::{
     config::{Config, Exposure, SettingsPatch},
-    connection::endpoint,
+    connection::{Connector, CredentialStores, endpoint},
     credentials::{CredentialStore, FileCredentials},
     protocol::{Identity, Metrics},
     service::{Agent, AudioControl, MetricsProvider, PowerControl},
@@ -346,6 +346,43 @@ fn failed_settings_write_preserves_policy() {
     assert_eq!(agent.sample_interval_seconds(), 5);
     assert!(!snapshots.has_changed().unwrap());
 }
+#[tokio::test]
+async fn locked_platform_store_stops_pairing_before_network_without_falling_back() {
+    struct Locked;
+    impl CredentialStore for Locked {
+        fn prepare(&self) -> anyhow::Result<()> {
+            anyhow::bail!("Keychain locked")
+        }
+        fn get(&self, _: &str) -> anyhow::Result<String> {
+            panic!("unexpected credential access")
+        }
+        fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            panic!("unexpected credential write")
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            panic!("unexpected credential deletion")
+        }
+    }
+    let (dir, agent, _) = fixture();
+    let files = dir.path().join("credentials");
+    let connector = Connector::new(
+        agent.clone(),
+        CredentialStores {
+            platform: Arc::new(Locked),
+            file: Some(Arc::new(FileCredentials(files.clone()))),
+        },
+        false,
+    );
+    let error = connector
+        .pair("https://127.0.0.1:1".into(), "ABCD-EFGH-JKMN-PQRS".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Keychain locked");
+    assert!(!files.exists());
+    assert!(agent.enrollment().is_none());
+    assert!(!connector.is_pairing());
+}
+
 #[test]
 fn credentials_are_separate_private_files_and_reject_traversal() {
     let directory = tempfile::tempdir().unwrap();

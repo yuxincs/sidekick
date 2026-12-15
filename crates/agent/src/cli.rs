@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host_agent_core::{
-    config::SettingsPatch,
+    config::{CredentialStorage, SettingsPatch},
     connection::{endpoint, pairing_code},
 };
 use std::{
@@ -52,6 +52,9 @@ pub enum Command {
         /// Read the one-time code from a pipe instead of prompting
         #[arg(long)]
         code_stdin: bool,
+        /// Where to save this pairing. The selection is remembered across restarts
+        #[arg(long, value_enum)]
+        credential_store: Option<Storage>,
     },
     /// Remove the local pairing and stored device credential
     #[command(visible_alias = "unpair")]
@@ -61,6 +64,19 @@ pub enum Command {
         #[arg(value_enum, default_value = "status")]
         mode: Login,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Storage {
+    /// macOS default. Requires an unlocked Keychain
+    #[cfg(target_os = "macos")]
+    Keychain,
+    /// Windows default
+    #[cfg(windows)]
+    CredentialManager,
+    /// Private unencrypted file (mode 0600). Linux default, opt-in on macOS
+    #[cfg(unix)]
+    File,
 }
 
 #[derive(Subcommand)]
@@ -147,12 +163,22 @@ impl Command {
                 sample_interval_seconds: c.interval,
             }),
             Self::Config { .. } | Self::Status => Request::Status,
-            Self::Pair { url, code_stdin } => {
+            Self::Pair {
+                url,
+                code_stdin,
+                credential_store,
+            } => {
                 let url = url.trim().to_owned();
                 endpoint(&url, "/api/sidekick/pair", false)?;
+                let credential_store = match credential_store {
+                    #[cfg(unix)]
+                    Some(Storage::File) => CredentialStorage::File,
+                    _ => CredentialStorage::Platform,
+                };
                 Request::Pair {
                     url,
                     code: read_code(code_stdin)?,
+                    credential_store,
                 }
             }
             Self::Disconnect => Request::Disconnect,
@@ -203,6 +229,9 @@ pub fn print_status(s: &Status, json: bool) -> Result<()> {
     );
     if s.running {
         println!("Connection       {}", s.connection);
+    }
+    if let Some(store) = &s.credential_store {
+        println!("Credential store {store}");
     }
     println!("Start at login   {}", login_mode(s.startup));
     println!("Sample interval  {} s", s.sample_interval_seconds);

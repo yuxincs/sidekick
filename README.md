@@ -70,6 +70,21 @@ The tray and headless modes apply CLI changes immediately through a local Unix s
 
 To isolate a profile, pass `--config-dir PATH` on every invocation, including startup registration. For example, `sidekick --config-dir ~/sidekick-server startup headless` records that directory for future logins. Only one profile can start automatically per user. Login registration requires a desktop login session. On a server without one, run `sidekick --headless` under the same account using your service manager. OS credential stores and audio devices must be accessible to that account.
 
+### Pairing a Mac over SSH
+
+macOS uses Keychain by default. If it is locked, run `security unlock-keychain` in the same SSH session and enter the password at the macOS prompt. Sidekick checks the lock state before sending a code to Home Assistant. If a previous attempt already reached approval, get a new code. See [Apple’s guidance on SSH and Keychain access](https://developer.apple.com/forums/thread/724013).
+
+For a Mac that needs to run without an unlocked login Keychain, you can explicitly choose a file during pairing.
+
+```sh
+sidekick pair https://ha.example.com:8123 --credential-store file
+sidekick --headless
+```
+
+**File storage saves the device token unencrypted on disk.** The credentials directory is private to your account (`0700`) and the token file is owner-readable and writable (`0600`). Protect the profile and its backups. Sidekick never switches to files automatically after a Keychain error.
+
+The pairing remembers its storage choice. Check it with `sidekick status`. To return to Keychain, use **Reconfigure** in Home Assistant and pair again with `--credential-store keychain` while the Keychain is unlocked.
+
 ## Desktop apps and startup
 
 | Platform | Package | Installation |
@@ -113,11 +128,11 @@ Update both the desktop app and the integration, then restart Home Assistant to 
 
 Pairing uses an 80-bit random one-time code, five-minute expiry, one atomic claimant, administrator confirmation, and an acknowledgement after credentials are saved. Pending sockets and attempts are bounded. Codes are invalid after HASS restart, cancellation, or use; interrupted enrollment can require a fresh code. User approval is protected by Home Assistant's existing administrator-only config-flow API.
 
-HASS generates a random 256-bit device credential using Python secrets. Only its SHA-256 hash is retained in the config entry; raw credentials and pairing codes are not logged. Credentials authenticate a single device on a dedicated integration endpoint and grant no general HASS API access. macOS/Windows desktop credentials live in Keychain/Credential Manager; Linux/headless tests use separate owner-only credential files (directory 0700, files 0600). Config JSON contains only the credential reference, HASS URL, and instance ID.
+HASS generates a random 256-bit device credential using Python secrets. Only its SHA-256 hash is retained in the config entry; raw credentials and pairing codes are not logged. Credentials authenticate a single device on a dedicated integration endpoint and grant no general HASS API access. Windows uses Credential Manager. macOS uses Keychain by default. Linux and [Macs explicitly paired with file storage](#pairing-a-mac-over-ssh) use owner-only files. The enrollment in config JSON records the credential reference, any explicit storage choice, HASS URL and instance ID.
 
 Production device connections always use WSS, system-trusted roots, and normal hostname verification. Revocation closes active sessions; invalid credentials stop retrying until re-pairing. Incoming snapshots and action results have size, schema, and device-identity checks. Shutdown and mute/unmute are allowlisted and checked locally on every invocation. Native WebSocket libraries and TLS implement the transport; no custom cryptography is used.
 
-Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio and temperature adapters, Windows Credential Manager, Windows named pipe security, and Windows console/error-dialog calls. Clippy requires each unsafe block to explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
+Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio and temperature adapters, the macOS Keychain lock check, Windows Credential Manager, Windows named pipe security, and Windows console/error-dialog calls. Clippy requires each unsafe block to explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
 
 ## Architecture
 
@@ -172,7 +187,7 @@ uv run ruff format --check custom_components tests scripts
 uv run pytest -q
 ```
 
-CLI tests exercise offline and live configuration, concurrent edits, login modes, cancellation, and TLS verification in temporary profiles. Successful CLI credential storage is tested on Linux using private temporary files.
+CLI tests exercise offline and live configuration, concurrent edits, login modes, cancellation, and TLS verification in temporary profiles. On macOS and Linux, the tests pair with private temporary credential files, verify permissions, roll back failed re-pairing, and reconnect from a fresh headless process.
 
 The test agent is a loopback-only test harness with deterministic metrics and harmless fake power and audio backends. Tests cover the real Rust client and HASS pairing/config-flow/entity lifecycle, TLS trust and rejection, native pairing input validation, audio permissions and state, approval failures, expired/reused codes, wrong-device credentials, reconnects, revocation, and stale actions. Audio tests cover event delivery without metrics ticks, permission changes, stale in-flight reads, device rebinding, stream failure/recovery, and Linux event filtering. No test requests a real OS shutdown, changes host audio, or modifies the user's startup settings.
 

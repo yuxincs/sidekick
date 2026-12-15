@@ -74,6 +74,23 @@ pub struct Enrollment {
     pub url: String,
     pub credential_id: String,
     pub instance_id: String,
+    // Missing in existing profiles. Always resolve those using the platform default.
+    #[serde(default, skip_serializing_if = "CredentialStorage::is_platform")]
+    pub credential_store: CredentialStorage,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialStorage {
+    #[default]
+    Platform,
+    File,
+}
+
+impl CredentialStorage {
+    fn is_platform(&self) -> bool {
+        *self == Self::Platform
+    }
 }
 
 impl Default for Config {

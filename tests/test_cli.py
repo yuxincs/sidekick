@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import sys
 
 import pytest
+from homeassistant.config_entries import SOURCE_RECONFIGURE
 
 from custom_components.sidekick.const import DOMAIN
 from custom_components.sidekick.pairing import digest
@@ -66,17 +68,27 @@ class Sidekick:
             pytest.fail(f"Sidekick exited before reporting {pattern!r}: {self.output.decode(errors='replace')}")
 
     async def status(self):
-        return json.loads(await self.finish(await self.start("status", "--json")))
+        status = json.loads(await self.finish(await self.start("status", "--json")))
+        assert status["credential_store"] == ("file" if status["paired"] else None)
+        return status
 
     async def headless(self):
         self.agent = await self.start("--headless")
         await self.message(self.agent, b"Sidekick started")
         assert (await self.status())["running"]
 
-    async def pair(self, hass, *, trusted=True):
-        flow, code = await begin(hass)
+    async def pair(self, hass, *, trusted=True, reconfigure=None):
+        if reconfigure is None:
+            flow, code = await begin(hass)
+        else:
+            flow = await hass.config_entries.flow.async_init(
+                DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": reconfigure.entry_id}
+            )
+            code = flow["description_placeholders"]["code"]
         self.secrets.extend((code.encode(), code.replace("-", "").encode()))
-        client = await self.start("pair", self.url, "--code-stdin", trusted=trusted)
+        # Never touch the macOS Keychain. Exercise Linux's default on first pairing.
+        store = ("--credential-store", "file") if sys.platform == "darwin" or reconfigure is not None else ()
+        client = await self.start("pair", self.url, "--code-stdin", *store, trusted=trusted)
         client.stdin.write(f"{code}\n".encode())
         await client.stdin.drain()
         if trusted:
@@ -146,9 +158,10 @@ async def test_cli_cancellation_releases_claim_and_allows_retry(hass, pairing_se
     assert not list((cli.directory / "credentials").glob("*"))
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Only Linux keeps credentials inside the temporary profile")
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="Requires isolated file credentials")
 @pytest.mark.parametrize("running", [False, True], ids=["offline", "running"])
-async def test_cli_approval_live_settings_and_disconnect(hass, cli, running):
+async def test_cli_approval_live_settings_and_disconnect(hass, pairing_server, cli, running):
+    manager, _ = pairing_server
     if running:
         await cli.headless()
     flow_id, client = await cli.pair(hass)
@@ -157,11 +170,16 @@ async def test_cli_approval_live_settings_and_disconnect(hass, cli, running):
     try:
         await cli.finish(client)
         await hass.async_block_till_done()
-        (credential,) = (cli.directory / "credentials").iterdir()
+        credentials = cli.directory / "credentials"
+        (credential,) = credentials.iterdir()
+        assert stat.S_IMODE(credentials.stat().st_mode) == 0o700
+        assert stat.S_IMODE(credential.stat().st_mode) == 0o600
         token = await asyncio.to_thread(credential.read_bytes)
         cli.secrets.append(token)
         assert digest(token.decode()) == entry.data["token_hash"]
-        assert token not in await asyncio.to_thread((cli.directory / "config.json").read_bytes)
+        config = cli.directory / "config.json"
+        original = await asyncio.to_thread(config.read_bytes)
+        assert token not in original
         status = await cli.status()
         assert status["running"] is running and status["paired"]
         assert status["url"] == cli.url
@@ -169,6 +187,17 @@ async def test_cli_approval_live_settings_and_disconnect(hass, cli, running):
         assert credential.name.encode() not in cli.output
 
         if not running:
+            # Fail after Sidekick saved the replacement, before HA commits the reconfiguration.
+            retry, client = await cli.pair(hass, reconfigure=entry)
+            pending = manager.pairings[retry]
+            await manager.approve(pending)
+            cli.secrets.append(pending.decision.result()["token"].encode())
+            hass.config_entries.flow.async_abort(retry)
+            await cli.finish(client, success=False)
+            assert list(credentials.iterdir()) == [credential]
+            assert digest(await asyncio.to_thread(credential.read_text)) == entry.data["token_hash"]
+            assert await asyncio.to_thread(config.read_bytes) == original
+            # A fresh agent must authenticate with the persisted choice and original credential.
             await cli.headless()
         await eventually(lambda: entry.runtime_data.connected, timeout=10)
         await cli.finish(await cli.start("config", "set", "--memory", "on", "--interval", "1"))

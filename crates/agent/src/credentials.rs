@@ -1,25 +1,88 @@
 #[cfg(not(target_os = "linux"))]
 use anyhow::Result;
-use host_agent_core::credentials::CredentialStore;
+use host_agent_core::{
+    config::CredentialStorage, connection::CredentialStores, credentials::CredentialStore,
+};
+use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
-pub fn store(directory: std::path::PathBuf) -> std::sync::Arc<dyn CredentialStore> {
-    std::sync::Arc::new(host_agent_core::credentials::FileCredentials(
-        directory.join("credentials"),
-    ))
+pub fn stores(_directory: &std::path::Path) -> CredentialStores {
+    #[cfg(unix)]
+    let files: Arc<dyn CredentialStore> = Arc::new(host_agent_core::credentials::FileCredentials(
+        _directory.join("credentials"),
+    ));
+    CredentialStores {
+        #[cfg(target_os = "linux")]
+        platform: files.clone(),
+        #[cfg(not(target_os = "linux"))]
+        platform: Arc::new(NativeStore),
+        #[cfg(unix)]
+        file: Some(files),
+        #[cfg(windows)]
+        file: None,
+    }
 }
-#[cfg(not(target_os = "linux"))]
-pub fn store(_directory: std::path::PathBuf) -> std::sync::Arc<dyn CredentialStore> {
-    std::sync::Arc::new(NativeStore)
+
+pub fn storage_name(storage: CredentialStorage) -> &'static str {
+    match storage {
+        CredentialStorage::File => "file",
+        #[cfg(target_os = "macos")]
+        CredentialStorage::Platform => "keychain",
+        #[cfg(target_os = "windows")]
+        CredentialStorage::Platform => "credential-manager",
+        #[cfg(target_os = "linux")]
+        CredentialStorage::Platform => "file",
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 struct NativeStore;
+
+#[cfg(target_os = "macos")]
+const KEYCHAIN_HELP: &str = "macOS Keychain is locked or needs user interaction. Run `security unlock-keychain` in the same terminal and retry. For an unattended Mac, pair with `--credential-store file` to store the token in a private, unencrypted file.";
+
+#[cfg(target_os = "macos")]
+fn keychain_error(error: security_framework::base::Error) -> anyhow::Error {
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+    if error.code() == ERR_SEC_INTERACTION_NOT_ALLOWED {
+        anyhow::anyhow!(KEYCHAIN_HELP)
+    } else {
+        error.into()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "Read the default macOS Keychain lock state before claiming a pairing code"
+)]
+fn check_default_keychain() -> Result<()> {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
+    }
+    const UNLOCKED: u32 = 1;
+    let mut status = 0;
+    // SAFETY: A null keychain selects the user's default keychain. status is a
+    // live, writable SecKeychainStatus (UInt32) for the synchronous call.
+    let code = unsafe { SecKeychainGetStatus(std::ptr::null(), &mut status) };
+    if code != 0 {
+        return Err(keychain_error(security_framework::base::Error::from_code(
+            code,
+        )));
+    }
+    anyhow::ensure!(status & UNLOCKED != 0, KEYCHAIN_HELP);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 impl CredentialStore for NativeStore {
+    fn prepare(&self) -> Result<()> {
+        check_default_keychain()
+    }
     fn get(&self, id: &str) -> Result<String> {
         Ok(String::from_utf8(
-            security_framework::passwords::get_generic_password("dev.HostAgent.Sidekick", id)?,
+            security_framework::passwords::get_generic_password("dev.HostAgent.Sidekick", id)
+                .map_err(keychain_error)?,
         )?)
     }
     fn set(&self, id: &str, secret: &str) -> Result<()> {
@@ -27,11 +90,13 @@ impl CredentialStore for NativeStore {
             "dev.HostAgent.Sidekick",
             id,
             secret.as_bytes(),
-        )?;
+        )
+        .map_err(keychain_error)?;
         Ok(())
     }
     fn delete(&self, id: &str) -> Result<()> {
-        security_framework::passwords::delete_generic_password("dev.HostAgent.Sidekick", id)?;
+        security_framework::passwords::delete_generic_password("dev.HostAgent.Sidekick", id)
+            .map_err(keychain_error)?;
         Ok(())
     }
 }

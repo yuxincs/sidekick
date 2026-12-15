@@ -221,11 +221,8 @@ fn open_profile(
         Arc::new(power::HostPower),
         Arc::new(audio::HostAudio),
     );
-    let connector = host_agent_core::connection::Connector::new(
-        agent.clone(),
-        credentials::store(dir.to_owned()),
-        false,
-    );
+    let connector =
+        host_agent_core::connection::Connector::new(agent.clone(), credentials::stores(dir), false);
     Ok(Control {
         agent,
         connector,

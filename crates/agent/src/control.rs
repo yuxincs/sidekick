@@ -10,7 +10,7 @@ mod platform;
 use crate::startup::{NativeStartup, StartupControl, StartupMode};
 use anyhow::{Context, Result, bail, ensure};
 use host_agent_core::{
-    config::{Exposure, SettingsPatch},
+    config::{CredentialStorage, Exposure, SettingsPatch},
     connection::{Connector, endpoint},
     protocol::{Identity, Metrics},
     service::Agent,
@@ -34,18 +34,24 @@ use uuid::Uuid;
 pub enum Request {
     Status,
     Configure(SettingsPatch),
-    Pair { url: String, code: String },
+    Pair {
+        url: String,
+        code: String,
+        #[serde(default)]
+        credential_store: CredentialStorage,
+    },
     Disconnect,
     Startup(Option<StartupMode>),
 }
 
-// Explicit allowlist. Never expose Config, Enrollment or the credential store.
+// Explicit allowlist. Only report the storage type, never the credential or its identifier.
 #[derive(Serialize, Deserialize)]
 pub struct Status {
     pub device: Identity,
     pub running: bool,
     pub headless: bool,
     pub paired: bool,
+    pub credential_store: Option<String>,
     pub url: Option<String>,
     pub connection: String,
     pub exposure: Exposure,
@@ -72,9 +78,13 @@ impl Control {
         match request {
             Request::Status => {}
             Request::Configure(patch) => self.agent.configure(patch)?,
-            Request::Pair { url, code } => {
+            Request::Pair {
+                url,
+                code,
+                credential_store,
+            } => {
                 self.connector
-                    .pair_until_cancelled(url, code, cancelled)
+                    .pair_until_cancelled(url, code, credential_store, cancelled)
                     .await?;
             }
             Request::Disconnect => self.connector.disconnect().await?,
@@ -98,6 +108,9 @@ impl Control {
             running: self.running,
             headless: self.headless,
             paired: enrollment.is_some(),
+            credential_store: enrollment
+                .as_ref()
+                .map(|e| crate::credentials::storage_name(e.credential_store).to_owned()),
             url: enrollment
                 .map(|e| e.url)
                 .filter(|url| endpoint(url, "", false).is_ok()),
@@ -292,6 +305,7 @@ mod tests {
                 Request::Pair {
                     url: "https://ha".into(),
                     code: String::new(),
+                    credential_store: CredentialStorage::Platform,
                 },
                 "12345a",
             ),

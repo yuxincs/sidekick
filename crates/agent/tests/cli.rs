@@ -124,6 +124,12 @@ fn offline_updates_preserve_identity_and_do_not_disclose_enrollment() {
     );
     assert_eq!(status["device"], initial["device"]);
     assert_eq!(status["paired"], true);
+    #[cfg(target_os = "macos")]
+    assert_eq!(status["credential_store"], "keychain");
+    #[cfg(target_os = "linux")]
+    assert_eq!(status["credential_store"], "file");
+    #[cfg(windows)]
+    assert_eq!(status["credential_store"], "credential-manager");
     assert_eq!(status["url"], "https://ha.local");
     assert!(
         status["exposure"]

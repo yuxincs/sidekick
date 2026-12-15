@@ -1,6 +1,6 @@
 //! Device-initiated pairing and push sessions; no network listener.
 use crate::{
-    config::Enrollment,
+    config::{CredentialStorage, Enrollment},
     credentials::CredentialStore,
     protocol::{ClientMessage, ServerMessage},
     service::Agent,
@@ -44,9 +44,33 @@ pub struct ConnectionStatus {
     pub comparison: Option<String>,
 }
 
+/// Platform adapters provide the normal store and, where supported, an explicit
+/// file option. A failed read or write never switches to a different store.
+pub struct CredentialStores {
+    pub platform: Arc<dyn CredentialStore>,
+    pub file: Option<Arc<dyn CredentialStore>>,
+}
+
+impl CredentialStores {
+    fn select(&self, storage: CredentialStorage) -> Result<&dyn CredentialStore> {
+        match storage {
+            CredentialStorage::Platform => Ok(self.platform.as_ref()),
+            CredentialStorage::File => self
+                .file
+                .as_deref()
+                .context("File credentials are unavailable on this platform"),
+        }
+    }
+
+    fn delete(&self, enrollment: &Enrollment) -> Result<()> {
+        self.select(enrollment.credential_store)?
+            .delete(&enrollment.credential_id)
+    }
+}
+
 pub struct Connector {
     agent: Arc<Agent>,
-    store: Arc<dyn CredentialStore>,
+    stores: CredentialStores,
     status: watch::Sender<ConnectionStatus>,
     changed: watch::Sender<u64>,
     pairing: Mutex<()>,
@@ -100,7 +124,7 @@ impl Connector {
     /// The insecure switch is for explicit loopback-only test harnesses; desktop callers pass false.
     pub fn new(
         agent: Arc<Agent>,
-        store: Arc<dyn CredentialStore>,
+        stores: CredentialStores,
         allow_loopback_http: bool,
     ) -> Arc<Self> {
         let url = agent.enrollment().map(|e| e.url);
@@ -123,7 +147,7 @@ impl Connector {
         let (changed, _) = watch::channel(0);
         Arc::new(Self {
             agent,
-            store,
+            stores,
             status,
             changed,
             pairing: Mutex::new(()),
@@ -149,8 +173,10 @@ impl Connector {
     }
 
     pub async fn pair(&self, base: String, code: String) -> Result<()> {
-        self.pair_until_cancelled(base, code, async |_| std::future::pending().await)
-            .await
+        self.pair_until_cancelled(base, code, CredentialStorage::Platform, async |_| {
+            std::future::pending().await
+        })
+        .await
     }
 
     /// The observer receives the comparison number and stays pending until the
@@ -160,13 +186,16 @@ impl Connector {
         &self,
         base: String,
         code: String,
+        storage: CredentialStorage,
         cancelled: impl AsyncFnOnce(String),
     ) -> Result<()> {
         let _guard = self
             .pairing
             .try_lock()
             .map_err(|_| anyhow::anyhow!("A pairing attempt is already in progress"))?;
-        let result = self.pair_inner(base.clone(), code, cancelled).await;
+        let result = self
+            .pair_inner(base.clone(), code, storage, cancelled)
+            .await;
         if let Err(error) = &result {
             self.report("error", &error.to_string(), None, Some(base));
         }
@@ -176,10 +205,13 @@ impl Connector {
         &self,
         base: String,
         code: String,
+        storage: CredentialStorage,
         cancelled: impl AsyncFnOnce(String),
     ) -> Result<()> {
         let target = endpoint(base.trim(), "/api/sidekick/pair", self.allow_loopback_http)?;
         let code = pairing_code(&code)?;
+        let store = self.stores.select(storage)?;
+        store.prepare()?;
         self.report(
             "pairing",
             "Connecting securely to Home Assistant…",
@@ -232,17 +264,18 @@ impl Connector {
             .context("Missing Home Assistant identity")?;
         Uuid::parse_str(instance).context("Invalid Home Assistant identity")?;
         let id = Uuid::new_v4().to_string();
-        self.store
+        store
             .set(&id, secret)
-            .context("Could not save the credential securely")?;
+            .map_err(|error| anyhow::anyhow!("Could not save the credential securely: {error}"))?;
         let old = self.agent.enrollment();
         let enrollment = Enrollment {
             url: base.trim().trim_end_matches('/').into(),
             credential_id: id.clone(),
             instance_id: instance.into(),
+            credential_store: storage,
         };
         if let Err(error) = self.agent.set_enrollment(Some(enrollment)) {
-            let _ = self.store.delete(&id);
+            let _ = store.delete(&id);
             return Err(error);
         }
         let completed = async {
@@ -257,11 +290,11 @@ impl Connector {
         .await;
         if let Err(error) = completed {
             self.agent.set_enrollment(old)?;
-            let _ = self.store.delete(&id);
+            let _ = store.delete(&id);
             return Err(error);
         }
         if let Some(old) = old {
-            let _ = self.store.delete(&old.credential_id);
+            let _ = self.stores.delete(&old);
         }
         let _ = socket.close(None).await;
         self.report(
@@ -283,7 +316,7 @@ impl Connector {
         self.agent.set_enrollment(None)?;
         self.notify();
         if let Some(old) = old {
-            self.store.delete(&old.credential_id)?;
+            self.stores.delete(&old)?;
         }
         self.report("unpaired", "Disconnected. Revoke this computer's pairing in Home Assistant if it is no longer used", None, None);
         Ok(())
@@ -350,7 +383,10 @@ impl Connector {
             "/api/sidekick/ws",
             self.allow_loopback_http,
         )?;
-        let secret = self.store.get(&enrollment.credential_id)?;
+        let secret = self
+            .stores
+            .select(enrollment.credential_store)?
+            .get(&enrollment.credential_id)?;
         let device_id = self.agent.subscribe().borrow().device.id.clone();
         let mut socket = open(&target, Some((&device_id, &secret))).await?;
         let response = receive_json(&mut socket, Duration::from_secs(10)).await?;
