@@ -1,3 +1,5 @@
+mod temperature;
+
 use host_agent_core::{config::Exposure, protocol::Metrics, service::MetricsProvider};
 use sysinfo::System;
 
@@ -35,6 +37,7 @@ impl MetricsProvider for HostMetrics {
                     Some(100.0 * self.system.used_memory() as f32 / total as f32);
             }
         }
+        temperature::sample(exposure, &mut metrics);
         metrics
     }
 }
@@ -48,6 +51,8 @@ mod tests {
         let data = provider.sample(Exposure::default());
         assert!(data.cpu_percent.is_none());
         assert!(data.memory_percent.is_none());
+        assert!(data.cpu_temperature_c.is_none());
+        assert!(data.gpu_temperature_c.is_none());
         assert!(provider.system.cpus().is_empty());
     }
     #[test]
