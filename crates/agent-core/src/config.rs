@@ -14,6 +14,51 @@ pub struct Exposure {
     pub audio: bool,
 }
 
+/// Only the supplied fields are changed. Identity and enrollment are never editable here.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SettingsPatch {
+    pub cpu: Option<bool>,
+    pub memory: Option<bool>,
+    pub cpu_temperature: Option<bool>,
+    pub gpu_temperature: Option<bool>,
+    pub shutdown: Option<bool>,
+    pub audio: Option<bool>,
+    pub sample_interval_seconds: Option<u64>,
+}
+
+impl SettingsPatch {
+    /// A control can submit just its edits even if another client has changed other settings.
+    pub fn between(previous: Exposure, next: Exposure) -> Self {
+        Self {
+            cpu: (previous.cpu != next.cpu).then_some(next.cpu),
+            memory: (previous.memory != next.memory).then_some(next.memory),
+            cpu_temperature: (previous.cpu_temperature != next.cpu_temperature)
+                .then_some(next.cpu_temperature),
+            gpu_temperature: (previous.gpu_temperature != next.gpu_temperature)
+                .then_some(next.gpu_temperature),
+            shutdown: (previous.shutdown != next.shutdown).then_some(next.shutdown),
+            audio: (previous.audio != next.audio).then_some(next.audio),
+            sample_interval_seconds: None,
+        }
+    }
+
+    pub(crate) fn apply_to(self, config: &mut Config) {
+        let previous = config.exposure;
+        config.exposure = Exposure {
+            cpu: self.cpu.unwrap_or(previous.cpu),
+            memory: self.memory.unwrap_or(previous.memory),
+            cpu_temperature: self.cpu_temperature.unwrap_or(previous.cpu_temperature),
+            gpu_temperature: self.gpu_temperature.unwrap_or(previous.gpu_temperature),
+            shutdown: self.shutdown.unwrap_or(previous.shutdown),
+            audio: self.audio.unwrap_or(previous.audio),
+        };
+        if let Some(seconds) = self.sample_interval_seconds {
+            config.sample_interval_seconds = seconds;
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Config {
     pub device_id: Uuid,
@@ -43,14 +88,19 @@ impl Default for Config {
 }
 
 impl Config {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=3600).contains(&self.sample_interval_seconds),
+            "Sample interval must be 1..3600 seconds"
+        );
+        Ok(())
+    }
+
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if path.exists() {
             let value: Self = serde_json::from_slice(&fs::read(path)?)
                 .context("Invalid agent config; refusing to overwrite it")?;
-            ensure!(
-                (1..=3600).contains(&value.sample_interval_seconds),
-                "Sample interval must be 1..3600 seconds"
-            );
+            value.validate()?;
             Ok(value)
         } else {
             let value = Self::default();
@@ -61,6 +111,7 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         use std::io::Write;
+        self.validate()?;
         let parent = path.parent().context("Config needs a parent directory")?;
         fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;

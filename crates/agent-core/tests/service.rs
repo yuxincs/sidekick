@@ -1,5 +1,5 @@
 use host_agent_core::{
-    config::{Config, Exposure},
+    config::{Config, Exposure, SettingsPatch},
     connection::endpoint,
     credentials::{CredentialStore, FileCredentials},
     protocol::{Identity, Metrics},
@@ -142,6 +142,29 @@ fn late_readings_cannot_restore_a_revoked_temperature() {
 }
 
 #[tokio::test]
+async fn changing_the_interval_reschedules_the_running_sampler() {
+    use std::time::Duration;
+    let (_dir, agent, _) = fixture();
+    let mut snapshots = agent.subscribe();
+    let worker = tokio::spawn(agent.clone().watch_metrics());
+    tokio::time::timeout(Duration::from_secs(4), async {
+        snapshots.changed().await.unwrap();
+        agent
+            .configure(SettingsPatch {
+                sample_interval_seconds: Some(1),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        // One immediate sample, then a periodic one before the original five-second tick.
+        snapshots.changed().await.unwrap();
+        snapshots.changed().await.unwrap();
+    })
+    .await
+    .expect("the sampler should use the new interval without a restart");
+    worker.abort();
+}
+
+#[tokio::test]
 async fn enabling_a_sensor_requests_a_sample_before_the_next_tick() {
     use std::time::Duration;
     let (_dir, agent, _) = fixture();
@@ -194,20 +217,134 @@ fn local_permission_checks_and_duplicate_ids_are_authoritative() {
     assert!(agent.execute("d", "shutdown", deadline()).is_err());
     assert_eq!(power.0.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn concurrent_partial_edits_merge_and_persist() {
+    let (dir, agent, _) = fixture();
+    let previous = agent.exposure();
+    let ui = SettingsPatch::between(
+        previous,
+        Exposure {
+            memory: true,
+            ..previous
+        },
+    );
+    let cli = SettingsPatch {
+        cpu: Some(true),
+        cpu_temperature: Some(true),
+        sample_interval_seconds: Some(3600),
+        ..SettingsPatch::default()
+    };
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            agent.configure(ui).unwrap();
+        });
+        start.wait();
+        agent.configure(cli).unwrap();
+    });
+    let saved = Config::load_or_create(&dir.path().join("config.json")).unwrap();
+    assert_eq!(
+        saved.exposure,
+        Exposure {
+            cpu: true,
+            memory: true,
+            cpu_temperature: true,
+            ..Exposure::default()
+        }
+    );
+    assert_eq!(agent.exposure(), saved.exposure);
+    assert_eq!(agent.sample_interval_seconds(), 3600);
+    assert_eq!(saved.sample_interval_seconds, 3600);
+}
+
+#[test]
+fn patch_revocation_clears_readings_and_denies_actions_immediately() {
+    let (_dir, agent, power) = fixture();
+    let previous = Exposure {
+        cpu: true,
+        gpu_temperature: true,
+        shutdown: true,
+        audio: true,
+        ..Exposure::default()
+    };
+    agent
+        .configure(SettingsPatch::between(Exposure::default(), previous))
+        .unwrap();
+    agent.refresh();
+    agent.execute("mute", "mute", deadline()).unwrap();
+    assert_eq!(agent.subscribe().borrow().metrics.audio_muted, Some(true));
+    assert_eq!(agent.subscribe().borrow().metrics.cpu_percent, Some(42.0));
+
+    let next = Exposure {
+        gpu_temperature: true,
+        ..Exposure::default()
+    };
+    agent
+        .configure(SettingsPatch::between(previous, next))
+        .unwrap();
+    let snapshots = agent.subscribe();
+    assert_eq!(snapshots.borrow().exposure, next);
+    assert_eq!(
+        serde_json::to_value(&snapshots.borrow().metrics).unwrap(),
+        serde_json::json!({"gpu_temperature_c": 64.0})
+    );
+    assert!(agent.execute("unmute", "unmute", deadline()).is_err());
+    assert!(agent.execute("shutdown", "shutdown", deadline()).is_err());
+    assert_eq!(power.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn invalid_settings_cannot_apply_part_of_a_patch() {
+    let (dir, agent, _) = fixture();
+    assert!(serde_json::from_str::<SettingsPatch>(r#"{"cpu":true,"device_id":"other"}"#).is_err());
+    agent
+        .configure(SettingsPatch {
+            cpu: Some(true),
+            ..SettingsPatch::default()
+        })
+        .unwrap();
+    let path = dir.path().join("config.json");
+    let original = std::fs::read(&path).unwrap();
+    let snapshots = agent.subscribe();
+    for seconds in [0, 3601] {
+        assert!(
+            agent
+                .configure(SettingsPatch {
+                    cpu: Some(false),
+                    shutdown: Some(true),
+                    sample_interval_seconds: Some(seconds),
+                    ..SettingsPatch::default()
+                })
+                .is_err()
+        );
+        assert!(agent.exposure().cpu);
+        assert!(!agent.exposure().shutdown);
+        assert_eq!(agent.sample_interval_seconds(), 5);
+        assert!(!snapshots.has_changed().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
 #[test]
 fn failed_settings_write_preserves_policy() {
     let (dir, agent, _) = fixture();
     std::fs::create_dir(dir.path().join("config.json")).unwrap();
+    let snapshots = agent.subscribe();
     assert!(
         agent
-            .set_exposure(Exposure {
-                shutdown: true,
-                audio: true,
-                ..Exposure::default()
+            .configure(SettingsPatch {
+                shutdown: Some(true),
+                audio: Some(true),
+                sample_interval_seconds: Some(10),
+                ..SettingsPatch::default()
             })
             .is_err()
     );
-    assert!(!agent.exposure().shutdown);
+    assert_eq!(agent.exposure(), Exposure::default());
+    assert_eq!(agent.sample_interval_seconds(), 5);
+    assert!(!snapshots.has_changed().unwrap());
 }
 #[test]
 fn credentials_are_separate_private_files_and_reject_traversal() {

@@ -1,6 +1,6 @@
 use crate::{
     audio::AudioSubscription,
-    config::{Config, Enrollment, Exposure},
+    config::{Config, Enrollment, Exposure, SettingsPatch},
     protocol::{Identity, Metrics, PROTOCOL_VERSION, Snapshot},
 };
 use anyhow::{Result, bail};
@@ -113,22 +113,43 @@ impl Agent {
         self.inner.lock().unwrap().config.exposure
     }
 
+    pub fn sample_interval_seconds(&self) -> u64 {
+        self.inner.lock().unwrap().config.sample_interval_seconds
+    }
+
     pub fn set_exposure(&self, exposure: Exposure) -> Result<()> {
+        self.update_settings(|config| config.exposure = exposure)
+    }
+
+    pub fn configure(&self, patch: SettingsPatch) -> Result<()> {
+        self.update_settings(|config| patch.apply_to(config))
+    }
+
+    fn update_settings(&self, update: impl FnOnce(&mut Config)) -> Result<()> {
+        // Merge under the same lock as persistence so unrelated edits cannot race.
         let mut inner = self.inner.lock().unwrap();
         let mut next = inner.config.clone();
-        next.exposure = exposure;
-        next.save(&self.config_path)?;
+        update(&mut next);
         let previous = inner.config.exposure;
-        inner.config = next;
-        inner.exposure_generation = inner.exposure_generation.wrapping_add(1);
-        // Remove revoked values from the cache without interrupting unrelated sensors.
-        inner.metrics.apply_exposure(exposure);
-        if previous.audio != exposure.audio {
-            inner.audio_generation = inner.audio_generation.wrapping_add(1);
-            self.audio_policy.send_replace(inner.audio_generation);
+        let exposure = next.exposure;
+        let interval_changed = inner.config.sample_interval_seconds != next.sample_interval_seconds;
+        if previous == exposure && !interval_changed {
+            return Ok(());
         }
-        self.publish(&inner);
-        if (exposure.cpu && !previous.cpu)
+        next.save(&self.config_path)?;
+        inner.config = next;
+        if previous != exposure {
+            inner.exposure_generation = inner.exposure_generation.wrapping_add(1);
+            // Remove revoked values from the cache without interrupting unrelated sensors.
+            inner.metrics.apply_exposure(exposure);
+            if previous.audio != exposure.audio {
+                inner.audio_generation = inner.audio_generation.wrapping_add(1);
+                self.audio_policy.send_replace(inner.audio_generation);
+            }
+            self.publish(&inner);
+        }
+        if interval_changed
+            || (exposure.cpu && !previous.cpu)
             || (exposure.memory && !previous.memory)
             || (exposure.cpu_temperature && !previous.cpu_temperature)
             || (exposure.gpu_temperature && !previous.gpu_temperature)
@@ -138,17 +159,23 @@ impl Agent {
         Ok(())
     }
 
-    /// Sample immediately on startup and when a sensor is enabled. Avoid
-    /// replaying missed intervals after a system sleep or slow driver call.
+    /// Sample immediately on startup, sensor enablement, or an interval change.
+    /// Avoid replaying missed intervals after a system sleep or slow driver call.
     pub async fn watch_metrics(self: Arc<Self>) {
         use tokio::time::{Duration, MissedTickBehavior, interval};
-        let seconds = self.inner.lock().unwrap().config.sample_interval_seconds;
-        let mut timer = interval(Duration::from_secs(seconds));
-        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let new_timer = || {
+            let mut timer = interval(Duration::from_secs(self.sample_interval_seconds()));
+            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            timer
+        };
+        let mut timer = new_timer();
         loop {
             tokio::select! {
                 _ = timer.tick() => {}
-                _ = self.sample_requested.notified() => timer.reset(),
+                _ = self.sample_requested.notified() => {
+                    timer = new_timer();
+                    continue;
+                }
             }
             let worker = self.clone();
             if tokio::task::spawn_blocking(move || worker.refresh())
