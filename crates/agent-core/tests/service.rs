@@ -346,41 +346,197 @@ fn failed_settings_write_preserves_policy() {
     assert_eq!(agent.sample_interval_seconds(), 5);
     assert!(!snapshots.has_changed().unwrap());
 }
-#[tokio::test]
-async fn locked_platform_store_stops_pairing_before_network_without_falling_back() {
-    struct Locked;
-    impl CredentialStore for Locked {
+mod credential_fallback {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use host_agent_core::{
+        config::CredentialStorage::{File, Platform},
+        connection::PairingEvent,
+    };
+    use serde_json::{Value, json};
+    use std::{collections::HashMap, sync::Mutex, time::Duration};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    const CODE: &str = "ABCD-EFGH-JKMN-PQRS";
+    const SECRET: &str = "test-credential-that-must-never-appear-in-config";
+
+    #[derive(Default)]
+    struct Store {
+        locked: bool,
+        read_only: bool,
+        values: Mutex<HashMap<String, String>>,
+    }
+
+    impl CredentialStore for Store {
         fn prepare(&self) -> anyhow::Result<()> {
-            anyhow::bail!("Keychain locked")
+            anyhow::ensure!(!self.locked, "Keychain locked");
+            Ok(())
         }
-        fn get(&self, _: &str) -> anyhow::Result<String> {
-            panic!("unexpected credential access")
+        fn get(&self, id: &str) -> anyhow::Result<String> {
+            Ok(self.values.lock().unwrap()[id].clone())
         }
-        fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            panic!("unexpected credential write")
+        fn set(&self, id: &str, secret: &str) -> anyhow::Result<()> {
+            assert!(!self.locked);
+            anyhow::ensure!(!self.read_only, "Write refused");
+            self.values.lock().unwrap().insert(id.into(), secret.into());
+            Ok(())
         }
-        fn delete(&self, _: &str) -> anyhow::Result<()> {
-            panic!("unexpected credential deletion")
+        fn delete(&self, id: &str) -> anyhow::Result<()> {
+            self.values.lock().unwrap().remove(id);
+            Ok(())
         }
     }
-    let (dir, agent, _) = fixture();
-    let files = dir.path().join("credentials");
-    let connector = Connector::new(
-        agent.clone(),
-        CredentialStores {
-            platform: Arc::new(Locked),
-            file: Some(Arc::new(FileCredentials(files.clone()))),
-        },
-        false,
-    );
-    let error = connector
-        .pair("https://127.0.0.1:1".into(), "ABCD-EFGH-JKMN-PQRS".into())
-        .await
-        .unwrap_err();
-    assert_eq!(error.to_string(), "Keychain locked");
-    assert!(!files.exists());
-    assert!(agent.enrollment().is_none());
-    assert!(!connector.is_pairing());
+
+    #[tokio::test]
+    async fn declining_or_lacking_a_distinct_fallback_never_claims_a_code() {
+        let (_dir, agent, _) = fixture();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let locked = Arc::new(Store {
+            locked: true,
+            ..Store::default()
+        });
+        let files = Arc::new(Store::default());
+        let connector = |platform, file| {
+            Connector::new(agent.clone(), CredentialStores { platform, file }, true)
+        };
+        let client = connector(locked.clone(), Some(files.clone()));
+        let error = client.pair(base.clone(), CODE.into()).await.unwrap_err();
+        assert_eq!(error.to_string(), "Keychain locked");
+        let mut prompted = false;
+        let error = client
+            .pair_interactive(base.clone(), CODE.into(), Platform, |event| {
+                assert!(matches!(
+                    event,
+                    PairingEvent::FileFallback {
+                        timeout_seconds: 120,
+                        ..
+                    }
+                ));
+                prompted = true;
+                std::future::ready(false)
+            })
+            .await
+            .unwrap_err();
+        assert!(prompted && !client.is_pairing());
+        assert_eq!(error.to_string(), "Keychain locked");
+        for (client, storage) in [
+            (connector(locked.clone(), None), Platform),
+            (connector(locked.clone(), Some(locked.clone())), Platform),
+            (connector(files.clone(), Some(locked)), File),
+        ] {
+            let error = client
+                .pair_interactive(base.clone(), CODE.into(), storage, async |_| {
+                    panic!("No fallback should be offered")
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Keychain locked");
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(files.values.lock().unwrap().is_empty());
+        assert!(agent.enrollment().is_none());
+    }
+
+    async fn approve(listener: TcpListener, expect_ack: bool) {
+        let mut ws = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        let claim = ws.next().await.unwrap().unwrap();
+        let claim: Value = serde_json::from_slice(&claim.into_data()).unwrap();
+        let instance = uuid::Uuid::new_v4();
+        for message in [
+            json!({"type":"pending","comparison":"012345"}),
+            json!({"type":"credential","device_id":claim["device"]["id"],"instance_id":instance,"token":SECRET}),
+        ] {
+            ws.send(Message::text(message.to_string())).await.unwrap();
+        }
+        let ack = ws.next().await;
+        if expect_ack {
+            let ack: Value = serde_json::from_slice(&ack.unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(ack, json!({"type":"credential_saved"}));
+            ws.send(Message::text(
+                json!({"type":"paired","instance_id":instance}).to_string(),
+            ))
+            .await
+            .unwrap();
+        } else {
+            assert!(!matches!(ack, Some(Ok(Message::Text(_)))));
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_requires_consent_before_pairing_and_after_a_late_write_failure() {
+        for (locked, accept) in [(true, true), (false, true), (false, false)] {
+            let (dir, agent, _) = fixture();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let files = Arc::new(Store::default());
+            let stores = CredentialStores {
+                platform: Arc::new(Store {
+                    locked,
+                    read_only: !locked,
+                    ..Store::default()
+                }),
+                file: Some(files.clone()),
+            };
+            let client = Connector::new(agent.clone(), stores, true);
+            let mut events = Vec::new();
+            let pair = client.pair_interactive(base, CODE.into(), Platform, |event| match event {
+                PairingEvent::Approval(number) => {
+                    assert_eq!(number, "012345");
+                    events.push("approval");
+                    futures_util::future::Either::Left(std::future::pending())
+                }
+                PairingEvent::FileFallback {
+                    reason,
+                    timeout_seconds,
+                } => {
+                    assert_eq!(
+                        reason,
+                        if locked {
+                            "Keychain locked"
+                        } else {
+                            "Write refused"
+                        }
+                    );
+                    assert_eq!(timeout_seconds, if locked { 120 } else { 12 });
+                    events.push("fallback");
+                    futures_util::future::Either::Right(std::future::ready(accept))
+                }
+            });
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(pair, approve(listener, accept))
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                events,
+                if locked {
+                    ["fallback", "approval"]
+                } else {
+                    ["approval", "fallback"]
+                }
+            );
+            if accept {
+                result.unwrap();
+                let path = dir.path().join("config.json");
+                let saved = Config::load_or_create(&path).unwrap().enrollment.unwrap();
+                assert_eq!(saved.credential_store, File);
+                assert_eq!(files.get(&saved.credential_id).unwrap(), SECRET);
+                assert!(!std::fs::read_to_string(path).unwrap().contains(SECRET));
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "Write refused");
+                assert!(agent.enrollment().is_none());
+                assert!(files.values.lock().unwrap().is_empty());
+            }
+        }
+    }
 }
 
 #[test]

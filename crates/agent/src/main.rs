@@ -4,6 +4,7 @@ mod audio;
 mod cli;
 mod control;
 mod credentials;
+mod daemon;
 mod metrics;
 mod power;
 mod settings;
@@ -12,24 +13,16 @@ mod tray;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use cli::Cli;
+use cli::{Action, Cli, RunMode};
 use control::Control;
-use directories::ProjectDirs;
-use fs2::FileExt;
+use daemon::Profile;
 use host_agent_core::{config::Config, protocol::Identity, service::Agent};
-use std::{
-    fs::{File, OpenOptions},
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::IsTerminal, sync::Arc, time::Duration};
 
 fn main() {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let gui = std::env::args_os().len() == 1;
     #[cfg(target_os = "windows")]
-    if !gui && !std::env::args_os().any(|arg| arg == "--autostart") {
-        // A GUI executable stays console-free, while explicit CLI use can attach to its parent.
+    if !std::env::args_os().any(|arg| arg == "--autostart" || arg == "--daemon-child") {
+        // A desktop launch has no console. A terminal launch can reuse its parent console.
         #[expect(
             unsafe_code,
             reason = "Attach the Windows GUI executable to its parent console"
@@ -42,7 +35,13 @@ fn main() {
             );
         }
     }
-    if let Err(error) = run(Cli::parse()) {
+    let terminal = std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal()
+        || std::env::var_os("SSH_CONNECTION").is_some();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let gui = std::env::args_os().len() == 1 && !terminal;
+    if let Err(error) = run(Cli::parse(), terminal) {
         eprintln!("Sidekick: {error:#}");
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if gui {
@@ -84,87 +83,66 @@ fn show_error(message: &str) {
     alert.runModal();
 }
 
-fn run(args: Cli) -> Result<()> {
-    if args.command.is_some() && (args.headless || args.autostart) {
-        bail!("Use --headless separately to run Sidekick after configuring it");
+fn run(mut args: Cli, terminal: bool) -> Result<()> {
+    // Validate input and prompt for any pairing code before locking the profile.
+    let action = args.action(terminal)?;
+    #[cfg(unix)]
+    if matches!(action, Action::Run(RunMode::Daemon)) {
+        rustix::process::setsid().context("Could not detach Sidekick from the terminal")?;
     }
-    if args.command.is_none() && args.json {
-        bail!("Use sidekick status --json to print the current settings");
-    }
-    // Validate all input and prompt for a code before taking the profile lock.
-    let request = args.command.map(cli::Command::request).transpose()?;
-    let dir = match &args.config_dir {
-        Some(path) => path.clone(),
-        None => ProjectDirs::from("dev", "HostAgent", "HostAgent")
-            .context("No user config directory")?
-            .config_dir()
-            .to_owned(),
-    };
-    std::fs::create_dir_all(&dir).context("Could not create the Sidekick profile directory")?;
-    let config_override = args.config_dir.map(|_| dir.canonicalize()).transpose()?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("agent.lock"))?;
-
-    if let Some(request) = request {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+    let profile = Profile::new(args.config_dir)?;
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?;
-        let status = runtime.block_on(async {
-            // A starting agent may still be publishing its address. Another
-            // one-shot command may also briefly own the lock. Retry only before
-            // submission so a pairing or settings change is never replayed.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                if try_lock(&lock)? {
-                    let local = open_profile(&dir, config_override, false, false)?;
-                    return local.execute(request, async |number| {
-                        cli::approval(&number);
-                        let _ = tokio::signal::ctrl_c().await;
-                    }).await;
-                }
-                match control::connect(&dir).await {
-                    Ok(stream) => return control::remote(stream, request, cli::approval).await,
-                    Err(error) if tokio::time::Instant::now() >= deadline => {
-                        return Err(error).context("This profile is busy. Wait for any pending command, or restart the running copy with the updated Sidekick binary");
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                }
-            }
-        })?;
-        return cli::print_status(&status, args.json);
-    }
+            .build()
+    };
+    let status = match action {
+        Action::Run(mode) => return run_agent(&profile, mode, args.autostart),
+        Action::Manage(operation) => runtime()?.block_on(profile.manage(operation))?,
+        Action::Request(request) => runtime()?.block_on(profile.request(request))?,
+    };
+    cli::print_status(&status, args.json)
+}
 
-    if !try_lock(&lock)? {
-        if args.headless && !args.autostart {
-            bail!("Sidekick is already running for this profile. Use sidekick status");
-        }
-        return Ok(());
-    }
-
-    let profile = Arc::new(open_profile(&dir, config_override, true, args.headless)?);
+fn run_agent(profile: &Profile, mode: RunMode, autostart: bool) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
+    // Hold the profile until the control socket and all workers shut down.
+    let _lock = if mode == RunMode::Daemon {
+        runtime.block_on(profile.wait_for_lock("agent.lock"))?
+    } else {
+        match profile.agent_lock()? {
+            Some(lock) => lock,
+            None if mode == RunMode::Tray || autostart => return Ok(()),
+            None => bail!("Sidekick is already running for this profile. Use sidekick status"),
+        }
+    };
+    let control = Arc::new(open_profile(profile, Some(mode))?);
     let server = {
         let _guard = runtime.enter();
-        control::Server::bind(&dir).context("Could not start local CLI control")?
+        control::Server::bind(&profile.dir).context("Could not start local CLI control")?
     };
-    let control_task = runtime.spawn(server.serve(profile.clone()));
-    let audio_watcher = runtime.spawn(profile.agent.clone().watch_audio());
-    let sampler = runtime.spawn(profile.agent.clone().watch_metrics());
-    let connection_task = runtime.spawn(profile.connector.clone().run());
-    eprintln!("Sidekick started. Use sidekick status to check the connection.");
-    let result = if args.headless {
-        runtime.block_on(wait_for_shutdown())
-    } else {
+    let control_task = runtime.spawn(server.serve(control.clone()));
+    let audio_watcher = runtime.spawn(control.agent.clone().watch_audio());
+    let sampler = runtime.spawn(control.agent.clone().watch_metrics());
+    let connection_task = runtime.spawn(control.connector.clone().run());
+    if mode != RunMode::Daemon {
+        eprintln!("Sidekick started. Use sidekick status to check the connection.");
+    }
+    let result = if mode == RunMode::Tray {
         settings::run(
-            profile.agent.clone(),
-            profile.connector.clone(),
+            control.agent.clone(),
+            control.connector.clone(),
             runtime.handle().clone(),
-            profile.config_override.clone(),
+            control.config_override.clone(),
         )
+    } else {
+        runtime.block_on(async {
+            // A detached Windows process has no console to receive Ctrl+C.
+            tokio::select! {
+                _ = control.shutdown.notified() => Ok(()),
+                result = wait_for_shutdown(), if cfg!(unix) || (mode == RunMode::Foreground && !autostart) => result,
+            }
+        })
     };
     control_task.abort();
     connection_task.abort();
@@ -172,16 +150,6 @@ fn run(args: Cli) -> Result<()> {
     audio_watcher.abort();
     runtime.shutdown_timeout(Duration::from_secs(2));
     result
-}
-
-fn try_lock(lock: &File) -> Result<bool> {
-    match lock.try_lock_exclusive() {
-        Ok(()) => Ok(true),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Ok(false)
-        }
-        Err(error) => Err(error).context("Could not lock agent config"),
-    }
 }
 
 async fn wait_for_shutdown() -> Result<()> {
@@ -199,12 +167,8 @@ async fn wait_for_shutdown() -> Result<()> {
     Ok(())
 }
 
-fn open_profile(
-    dir: &Path,
-    config_override: Option<PathBuf>,
-    running: bool,
-    headless: bool,
-) -> Result<Control> {
+fn open_profile(profile: &Profile, mode: Option<RunMode>) -> Result<Control> {
+    let dir = &profile.dir;
     let path = dir.join("config.json");
     let config = Config::load_or_create(&path)?;
     let identity = Identity {
@@ -226,8 +190,8 @@ fn open_profile(
     Ok(Control {
         agent,
         connector,
-        config_override,
-        running,
-        headless,
+        config_override: profile.config_override.clone(),
+        mode,
+        shutdown: tokio::sync::Notify::new(),
     })
 }

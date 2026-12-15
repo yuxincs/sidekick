@@ -5,16 +5,16 @@ use crate::tray::{Event, Tray};
 use anyhow::Result;
 use eframe::egui::{self, RichText, ViewportCommand};
 use host_agent_core::{
-    config::SettingsPatch,
-    connection::{Connector, endpoint, pairing_code},
+    config::{CredentialStorage, SettingsPatch},
+    connection::{Connector, PairingEvent, endpoint, pairing_code},
     service::Agent,
 };
 use std::{
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use theme::{Palette, caption, card, divider, metric_row, switch_row};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::oneshot};
 use tray_icon::menu::MenuEvent;
 
 #[derive(Default)]
@@ -27,6 +27,64 @@ impl PairForm {
         let url = self.url.trim().to_owned();
         endpoint(&url, "/api/sidekick/pair", false)?;
         Ok((url, pairing_code(&self.code)?))
+    }
+}
+
+enum TaskUpdate {
+    Finished(Result<()>),
+    FileFallback(FilePrompt),
+}
+
+struct FilePrompt {
+    reason: String,
+    deadline: Instant,
+    reply: oneshot::Sender<bool>,
+    focus_cancel: bool,
+}
+
+impl FilePrompt {
+    fn show(&mut self, ctx: &egui::Context, p: Palette) -> Option<bool> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if self.reply.is_closed() || remaining.is_zero() {
+            return Some(false);
+        }
+        let frame = egui::Frame::new()
+            .fill(p.card)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(14)
+            .inner_margin(20);
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("keychain_fallback"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(350.0);
+                ui.heading("Keychain unavailable").on_hover_text(&self.reason);
+                ui.label("Save the pairing credential in an unencrypted file? Only your account will have permission to read it.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let seconds = remaining.as_secs_f64().ceil() as u64;
+                    caption(ui, &format!("Cancels in {seconds}s"), p);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cancel = ui.add(
+                            egui::Button::new(RichText::new("Cancel").color(p.on_accent))
+                                .fill(p.accent),
+                        );
+                        if std::mem::take(&mut self.focus_cancel) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            choice = Some(false);
+                        } else if ui.button("Use file").clicked() {
+                            choice = Some(true);
+                        }
+                    });
+                });
+            });
+        if modal.should_close() {
+            Some(false)
+        } else {
+            choice
+        }
     }
 }
 
@@ -73,7 +131,7 @@ pub fn run(
                 let _ = tx.send(event);
                 ctx.request_repaint();
             }));
-            let (results_tx, results) = mpsc::channel();
+            let (updates_tx, updates) = mpsc::channel();
             let enrolled_url = agent.enrollment().map(|e| e.url);
             let form = PairForm {
                 url: enrolled_url.clone().unwrap_or_default(),
@@ -95,8 +153,9 @@ pub fn run(
                 runtime,
                 tray,
                 menu,
-                results_tx,
-                results,
+                updates_tx,
+                updates,
+                file_prompt: None,
                 form,
                 enrolled_url,
                 busy: false,
@@ -115,8 +174,9 @@ struct Settings {
     runtime: Handle,
     tray: Tray,
     menu: mpsc::Receiver<MenuEvent>,
-    results_tx: mpsc::Sender<Result<()>>,
-    results: mpsc::Receiver<Result<()>>,
+    updates_tx: mpsc::Sender<TaskUpdate>,
+    updates: mpsc::Receiver<TaskUpdate>,
+    file_prompt: Option<FilePrompt>,
     form: PairForm,
     enrolled_url: Option<String>,
     busy: bool,
@@ -139,9 +199,20 @@ impl eframe::App for Settings {
                 Event::None => {}
             }
         }
-        while let Ok(result) = self.results.try_recv() {
-            self.busy = false;
-            self.error = result.err().map(|e| e.to_string());
+        while let Ok(update) = self.updates.try_recv() {
+            match update {
+                TaskUpdate::Finished(result) => {
+                    self.file_prompt = None;
+                    self.busy = false;
+                    self.error = result.err().map(|e| e.to_string());
+                }
+                TaskUpdate::FileFallback(prompt) => {
+                    if !prompt.reply.is_closed() {
+                        self.file_prompt = Some(prompt);
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    }
+                }
+            }
         }
         // A CLI command can finish pairing while this window is open.
         if !self.connector.is_pairing() {
@@ -155,9 +226,13 @@ impl eframe::App for Settings {
             }
         }
         self.tray.sync(&self.connector);
-        if !self.quit && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if self.quit || ctx.input(|i| i.viewport().close_requested()) {
+            // Dropping an unanswered prompt always declines file storage.
+            self.file_prompt = None;
+            if !self.quit {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
     }
@@ -186,6 +261,14 @@ impl eframe::App for Settings {
                     caption(ui, "Changes save automatically. Closing settings keeps Sidekick in the tray.", p);
                 });
             });
+        if let Some(choice) = self
+            .file_prompt
+            .as_mut()
+            .and_then(|prompt| prompt.show(ui.ctx(), p))
+            && let Some(prompt) = self.file_prompt.take()
+        {
+            let _ = prompt.reply.send(choice);
+        }
     }
 }
 
@@ -256,7 +339,7 @@ impl Settings {
             } else {
                 self.pair_fields(ui, p);
             }
-            if self.busy || self.connector.is_pairing() {
+            if self.file_prompt.is_none() && (self.busy || self.connector.is_pairing()) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -303,7 +386,7 @@ impl Settings {
                 match self.form.request() {
                     Ok((url, code)) => {
                         self.form.code.clear();
-                        self.launch(ui.ctx(), move |c| async move { c.pair(url, code).await });
+                        self.pair(ui.ctx(), url, code);
                     }
                     Err(e) => self.error = Some(e.to_string()),
                 }
@@ -311,6 +394,41 @@ impl Settings {
         });
         ui.add_space(6.0);
         caption(ui, "No Home Assistant password or API token needed.", p);
+    }
+
+    fn pair(&mut self, ctx: &egui::Context, url: String, code: String) {
+        // Only a pairing started in this window can ask for consent here.
+        let updates = self.updates_tx.clone();
+        let repaint = ctx.clone();
+        self.launch(ctx, move |connector| async move {
+            connector
+                .pair_interactive(
+                    url,
+                    code,
+                    CredentialStorage::Platform,
+                    async |event| match event {
+                        PairingEvent::Approval(_) => std::future::pending().await,
+                        PairingEvent::FileFallback {
+                            reason,
+                            timeout_seconds,
+                        } => {
+                            let (reply, choice) = oneshot::channel();
+                            let prompt = FilePrompt {
+                                reason,
+                                deadline: Instant::now() + Duration::from_secs(timeout_seconds),
+                                reply,
+                                focus_cancel: true,
+                            };
+                            if updates.send(TaskUpdate::FileFallback(prompt)).is_err() {
+                                return false;
+                            }
+                            repaint.request_repaint();
+                            choice.await.unwrap_or(false)
+                        }
+                    },
+                )
+                .await
+        });
     }
 
     fn permissions_card(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -424,11 +542,11 @@ impl Settings {
         self.busy = true;
         self.error = None;
         let connector = self.connector.clone();
-        let tx = self.results_tx.clone();
+        let tx = self.updates_tx.clone();
         let ctx = ctx.clone();
         self.runtime.spawn(async move {
             let result = operation(connector).await;
-            let _ = tx.send(result);
+            let _ = tx.send(TaskUpdate::Finished(result));
             ctx.request_repaint();
         });
     }
@@ -443,6 +561,44 @@ impl Drop for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_prompt_requires_explicit_consent() {
+        use egui::Key::{Enter, Escape, Tab};
+        let render = |keys: &[egui::Key]| {
+            let ctx = egui::Context::default();
+            theme::configure(&ctx);
+            let (reply, _answer) = oneshot::channel();
+            let mut prompt = FilePrompt {
+                reason: "Keychain locked".into(),
+                deadline: Instant::now() + Duration::from_secs(30),
+                reply,
+                focus_cancel: true,
+            };
+            let mut choice = None;
+            for key in std::iter::once(None).chain(keys.iter().copied().map(Some)) {
+                let mut input = egui::RawInput::default();
+                if let Some(key) = key {
+                    input.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    choice = choice.or_else(|| prompt.show(ui.ctx(), Palette::new(false)));
+                });
+                output.textures_delta.clear();
+            }
+            choice
+        };
+        assert_eq!(render(&[]), None);
+        assert_eq!(render(&[Enter]), Some(false));
+        assert_eq!(render(&[Escape]), Some(false));
+        assert_eq!(render(&[Tab, Enter]), Some(true));
+    }
 
     #[test]
     fn temperature_rows_hide_disabled_values_and_show_missing_readings() {

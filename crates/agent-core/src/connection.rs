@@ -44,8 +44,34 @@ pub struct ConnectionStatus {
     pub comparison: Option<String>,
 }
 
+pub enum PairingEvent {
+    /// Stay pending while the user compares this number in Home Assistant.
+    /// Completing this event cancels the attempt before the credential arrives.
+    Approval(String),
+    /// Only an affirmative response can authorize a different credential store.
+    FileFallback {
+        reason: String,
+        timeout_seconds: u64,
+    },
+}
+
+/// Pairing stays in its initiating interface, even when the agent runs detached.
+pub trait PairingObserver: Send {
+    fn observe(&mut self, event: PairingEvent) -> impl Future<Output = bool> + Send;
+}
+
+impl<F, Fut> PairingObserver for F
+where
+    F: FnMut(PairingEvent) -> Fut + Send,
+    Fut: Future<Output = bool> + Send,
+{
+    fn observe(&mut self, event: PairingEvent) -> impl Future<Output = bool> + Send {
+        self(event)
+    }
+}
+
 /// Platform adapters provide the normal store and, where supported, an explicit
-/// file option. A failed read or write never switches to a different store.
+/// file option. Switching stores requires consent during pairing.
 pub struct CredentialStores {
     pub platform: Arc<dyn CredentialStore>,
     pub file: Option<Arc<dyn CredentialStore>>,
@@ -65,6 +91,40 @@ impl CredentialStores {
     fn delete(&self, enrollment: &Enrollment) -> Result<()> {
         self.select(enrollment.credential_store)?
             .delete(&enrollment.credential_id)
+    }
+
+    async fn offer_file(
+        &self,
+        storage: CredentialStorage,
+        error: anyhow::Error,
+        timeout_seconds: u64,
+        observer: &mut impl PairingObserver,
+    ) -> Result<CredentialStorage> {
+        // On Linux the platform store already is the file store. Windows offers
+        // no file store. A user-selected file must never trigger another prompt.
+        if storage != CredentialStorage::Platform
+            || self
+                .file
+                .as_ref()
+                .is_none_or(|files| Arc::ptr_eq(files, &self.platform))
+        {
+            return Err(error);
+        }
+        let question = PairingEvent::FileFallback {
+            reason: error.to_string(),
+            timeout_seconds,
+        };
+        let accepted = timeout(
+            Duration::from_secs(timeout_seconds),
+            observer.observe(question),
+        )
+        .await
+        .context("File storage confirmation timed out. Retry pairing with a fresh code")?;
+        if !accepted {
+            return Err(error);
+        }
+        self.select(CredentialStorage::File)?.prepare()?;
+        Ok(CredentialStorage::File)
     }
 }
 
@@ -173,29 +233,32 @@ impl Connector {
     }
 
     pub async fn pair(&self, base: String, code: String) -> Result<()> {
-        self.pair_until_cancelled(base, code, CredentialStorage::Platform, async |_| {
-            std::future::pending().await
-        })
+        self.pair_interactive(
+            base,
+            code,
+            CredentialStorage::Platform,
+            async |event| match event {
+                PairingEvent::Approval(_) => std::future::pending().await,
+                PairingEvent::FileFallback { .. } => false,
+            },
+        )
         .await
     }
 
-    /// The observer receives the comparison number and stays pending until the
-    /// caller goes away. Only cancel while awaiting approval. Once a credential
-    /// arrives, always finish the save and acknowledgement or roll back.
-    pub async fn pair_until_cancelled(
+    /// All questions are handled by the caller that initiated this pairing.
+    /// Once a credential is saved, finish acknowledgement or roll back.
+    pub async fn pair_interactive(
         &self,
         base: String,
         code: String,
         storage: CredentialStorage,
-        cancelled: impl AsyncFnOnce(String),
+        observer: impl PairingObserver,
     ) -> Result<()> {
         let _guard = self
             .pairing
             .try_lock()
             .map_err(|_| anyhow::anyhow!("A pairing attempt is already in progress"))?;
-        let result = self
-            .pair_inner(base.clone(), code, storage, cancelled)
-            .await;
+        let result = self.pair_inner(base.clone(), code, storage, observer).await;
         if let Err(error) = &result {
             self.report("error", &error.to_string(), None, Some(base));
         }
@@ -205,13 +268,17 @@ impl Connector {
         &self,
         base: String,
         code: String,
-        storage: CredentialStorage,
-        cancelled: impl AsyncFnOnce(String),
+        mut storage: CredentialStorage,
+        mut observer: impl PairingObserver,
     ) -> Result<()> {
         let target = endpoint(base.trim(), "/api/sidekick/pair", self.allow_loopback_http)?;
         let code = pairing_code(&code)?;
-        let store = self.stores.select(storage)?;
-        store.prepare()?;
+        if let Err(error) = self.stores.select(storage)?.prepare() {
+            storage = self
+                .stores
+                .offer_file(storage, error, 120, &mut observer)
+                .await?;
+        }
         self.report(
             "pairing",
             "Connecting securely to Home Assistant…",
@@ -243,7 +310,7 @@ impl Connector {
         );
         let credential = tokio::select! {
             biased;
-            _ = cancelled(comparison) => bail!("Pairing cancelled"),
+            _ = observer.observe(PairingEvent::Approval(comparison)) => bail!("Pairing cancelled"),
             result = receive_json(&mut socket, Duration::from_secs(300)) => result?,
         };
         ensure!(
@@ -264,9 +331,16 @@ impl Connector {
             .context("Missing Home Assistant identity")?;
         Uuid::parse_str(instance).context("Invalid Home Assistant identity")?;
         let id = Uuid::new_v4().to_string();
-        store
-            .set(&id, secret)
-            .map_err(|error| anyhow::anyhow!("Could not save the credential securely: {error}"))?;
+        if let Err(error) = self.stores.select(storage)?.set(&id, secret) {
+            // Home Assistant waits up to 15 seconds for credential_saved. Leave
+            // time to persist the replacement and send its acknowledgement.
+            storage = self
+                .stores
+                .offer_file(storage, error, 12, &mut observer)
+                .await?;
+            self.stores.select(storage)?.set(&id, secret)?;
+        }
+        let store = self.stores.select(storage)?;
         let old = self.agent.enrollment();
         let enrollment = Enrollment {
             url: base.trim().trim_end_matches('/').into(),

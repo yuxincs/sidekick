@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use host_agent_core::{
     config::{CredentialStorage, SettingsPatch},
-    connection::{endpoint, pairing_code},
+    connection::{PairingEvent, endpoint, pairing_code},
 };
 use std::{
     io::{self, BufRead, IsTerminal, Read},
@@ -18,12 +18,20 @@ use std::{
     name = "sidekick",
     version,
     about = "Connect this computer to Home Assistant",
-    after_help = "With no command, Sidekick starts in the tray. Commands also work while Sidekick is running."
+    after_help = "Launching from a terminal starts the daemon. Opening the desktop app starts the tray."
 )]
 pub struct Cli {
-    /// Run without a tray or settings window
-    #[arg(long)]
+    /// Start the background daemon (same as start)
+    #[arg(long, conflicts_with_all = ["tray", "daemon_child"])]
     pub headless: bool,
+    /// Run without the tray and keep the process attached to this terminal
+    #[arg(long, conflicts_with_all = ["tray", "autostart", "daemon_child"])]
+    pub foreground: bool,
+    /// Open the desktop app from a terminal
+    #[arg(long, conflicts_with_all = ["autostart", "daemon_child"])]
+    pub tray: bool,
+    #[arg(long, hide = true, conflicts_with = "autostart")]
+    pub daemon_child: bool,
     #[arg(long, hide = true)]
     pub autostart: bool,
     /// Use an isolated profile in this directory
@@ -38,6 +46,12 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Start the background daemon, or show its status if already running
+    Start,
+    /// Shut down the headless agent for this profile
+    Stop,
+    /// Stop the headless agent and start a new daemon with this executable
+    Restart,
     /// Show connection, permissions, readings and login settings
     Status,
     /// Read or update sensor and control permissions
@@ -148,10 +162,59 @@ fn read_code(code_stdin: bool) -> Result<String> {
     pairing_code(&input)
 }
 
-impl Command {
-    pub fn request(self) -> Result<Request> {
-        Ok(match self {
-            Self::Config {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Start,
+    Stop,
+    Restart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    Tray,
+    Foreground,
+    Daemon,
+}
+
+pub enum Action {
+    Run(RunMode),
+    Manage(Operation),
+    Request(Request),
+}
+
+impl Cli {
+    pub fn action(&mut self, terminal: bool) -> Result<Action> {
+        let Some(command) = self.command.take() else {
+            // An OS login manager supervises its own process. Do not detach
+            // from that manager or recursively spawn from a daemon child.
+            let action = if self.daemon_child {
+                Action::Run(RunMode::Daemon)
+            } else if self.foreground || (self.autostart && self.headless) {
+                Action::Run(RunMode::Foreground)
+            } else if self.headless || (terminal && !self.autostart && !self.tray) {
+                Action::Manage(Operation::Start)
+            } else {
+                Action::Run(RunMode::Tray)
+            };
+            ensure!(
+                !self.json || self.headless && matches!(action, Action::Manage(_)),
+                "Use sidekick status --json to print the current settings"
+            );
+            return Ok(action);
+        };
+        ensure!(
+            !self.headless
+                && !self.tray
+                && !self.autostart
+                && !self.foreground
+                && !self.daemon_child,
+            "Choose a launch mode or a command separately"
+        );
+        Ok(Action::Request(match command {
+            Command::Start => return Ok(Action::Manage(Operation::Start)),
+            Command::Stop => return Ok(Action::Manage(Operation::Stop)),
+            Command::Restart => return Ok(Action::Manage(Operation::Restart)),
+            Command::Config {
                 command: Some(ConfigCommand::Set(c)),
             } => Request::Configure(SettingsPatch {
                 cpu: c.cpu,
@@ -162,8 +225,8 @@ impl Command {
                 shutdown: c.shutdown,
                 sample_interval_seconds: c.interval,
             }),
-            Self::Config { .. } | Self::Status => Request::Status,
-            Self::Pair {
+            Command::Config { .. } | Command::Status => Request::Status,
+            Command::Pair {
                 url,
                 code_stdin,
                 credential_store,
@@ -181,19 +244,50 @@ impl Command {
                     credential_store,
                 }
             }
-            Self::Disconnect => Request::Disconnect,
-            Self::Startup { mode } => Request::Startup(match mode {
+            Command::Disconnect => Request::Disconnect,
+            Command::Startup { mode } => Request::Startup(match mode {
                 Login::Status => None,
                 Login::Tray => Some(StartupMode::Tray),
                 Login::Headless => Some(StartupMode::Headless),
                 Login::Off => Some(StartupMode::Off),
             }),
-        })
+        }))
     }
 }
 
-pub fn approval(number: &str) {
-    eprintln!("Compare {number} with Home Assistant. Approve only if the numbers match.");
+fn affirmative(line: &str) -> bool {
+    matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+}
+
+pub async fn pairing_event(event: PairingEvent) -> bool {
+    match event {
+        PairingEvent::Approval(number) => {
+            eprintln!("Compare {number} with Home Assistant. Approve only if the numbers match.");
+            let _ = tokio::signal::ctrl_c().await;
+            false
+        }
+        PairingEvent::FileFallback {
+            reason,
+            timeout_seconds,
+        } => {
+            if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+                return false;
+            }
+            eprintln!("{}", reason.escape_debug());
+            eprint!(
+                "Save this device token in a private, unencrypted file instead? [y/N] ({timeout_seconds}s) "
+            );
+            // A blocked terminal read must not hold up shutdown on timeout.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let yes =
+                    io::stdin().lock().take(64).read_line(&mut line).is_ok() && affirmative(&line);
+                let _ = tx.send(yes);
+            });
+            rx.await.unwrap_or(false)
+        }
+    }
 }
 
 fn login_mode(mode: Option<StartupMode>) -> &'static str {
@@ -223,6 +317,9 @@ pub fn print_status(s: &Status, json: bool) -> Result<()> {
         s.device.version,
         s.device.name.escape_debug()
     );
+    if let Some(pid) = s.pid {
+        println!("Process ID       {pid}");
+    }
     println!(
         "Home Assistant   {paired}  {}",
         s.url.as_deref().unwrap_or_default()

@@ -7,11 +7,14 @@ mod platform;
 #[path = "control/windows.rs"]
 mod platform;
 
-use crate::startup::{NativeStartup, StartupControl, StartupMode};
+use crate::{
+    cli::RunMode,
+    startup::{NativeStartup, StartupControl, StartupMode},
+};
 use anyhow::{Context, Result, bail, ensure};
 use host_agent_core::{
     config::{CredentialStorage, Exposure, SettingsPatch},
-    connection::{Connector, endpoint},
+    connection::{Connector, PairingEvent, PairingObserver, endpoint},
     protocol::{Identity, Metrics},
     service::Agent,
 };
@@ -33,6 +36,7 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub enum Request {
     Status,
+    Stop,
     Configure(SettingsPatch),
     Pair {
         url: String,
@@ -50,6 +54,7 @@ pub struct Status {
     pub device: Identity,
     pub running: bool,
     pub headless: bool,
+    pub pid: Option<u32>,
     pub paired: bool,
     pub credential_store: Option<String>,
     pub url: Option<String>,
@@ -64,19 +69,29 @@ pub struct Control {
     pub agent: Arc<Agent>,
     pub connector: Arc<Connector>,
     pub config_override: Option<PathBuf>,
-    pub running: bool,
-    pub headless: bool,
+    pub mode: Option<RunMode>,
+    pub shutdown: tokio::sync::Notify,
 }
 
 impl Control {
     pub async fn execute(
         &self,
         request: Request,
-        cancelled: impl AsyncFnOnce(String),
+        observer: impl PairingObserver,
     ) -> Result<Status> {
         let startup = || NativeStartup::new(self.config_override.as_deref());
         match request {
             Request::Status => {}
+            Request::Stop => {
+                ensure!(
+                    self.mode != Some(RunMode::Tray),
+                    "This profile is running in the tray. Quit it from the tray first"
+                );
+                ensure!(
+                    !self.connector.is_pairing(),
+                    "Finish or cancel pairing before stopping Sidekick"
+                );
+            }
             Request::Configure(patch) => self.agent.configure(patch)?,
             Request::Pair {
                 url,
@@ -84,7 +99,7 @@ impl Control {
                 credential_store,
             } => {
                 self.connector
-                    .pair_until_cancelled(url, code, credential_store, cancelled)
+                    .pair_interactive(url, code, credential_store, observer)
                     .await?;
             }
             Request::Disconnect => self.connector.disconnect().await?,
@@ -105,8 +120,9 @@ impl Control {
         let enrollment = self.agent.enrollment();
         Status {
             device: snapshot.device,
-            running: self.running,
-            headless: self.headless,
+            running: self.mode.is_some(),
+            headless: matches!(self.mode, Some(RunMode::Foreground | RunMode::Daemon)),
+            pid: self.mode.map(|_| std::process::id()),
             paired: enrollment.is_some(),
             credential_store: enrollment
                 .as_ref()
@@ -114,7 +130,7 @@ impl Control {
             url: enrollment
                 .map(|e| e.url)
                 .filter(|url| endpoint(url, "", false).is_ok()),
-            connection: if self.running {
+            connection: if self.mode.is_some() {
                 self.connector.subscribe().borrow().phase.clone()
             } else {
                 "stopped".into()
@@ -136,6 +152,10 @@ struct Address {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Approval(String),
+    FileFallback {
+        reason: String,
+        timeout_seconds: u64,
+    },
     Status(Box<Status>),
     Error(String),
 }
@@ -208,20 +228,40 @@ impl Drop for Server {
     }
 }
 
+struct Relay<'a, T>(&'a mut T);
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> PairingObserver for Relay<'_, T> {
+    async fn observe(&mut self, event: PairingEvent) -> bool {
+        match event {
+            PairingEvent::Approval(number) => {
+                if write(self.0, &Reply::Approval(number)).await.is_ok() {
+                    // EOF cancels unapproved pairing if the CLI disappears.
+                    let _ = self.0.read_u8().await;
+                }
+                false
+            }
+            PairingEvent::FileFallback {
+                reason,
+                timeout_seconds,
+            } => {
+                let prompt = Reply::FileFallback {
+                    reason,
+                    timeout_seconds,
+                };
+                write(self.0, &prompt).await.is_ok() && read::<bool>(self.0).await.unwrap_or(false)
+            }
+        }
+    }
+}
+
 async fn serve_one(
     control: Arc<Control>,
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin + Send,
 ) -> Result<()> {
     let request = timeout(IO_TIMEOUT, read(&mut stream)).await??;
-    let result = control
-        .execute(request, async |number| {
-            if write(&mut stream, &Reply::Approval(number)).await.is_ok() {
-                // One request per connection. EOF, read error or extra input cancels
-                // an unapproved attempt when its CLI process exits.
-                let _ = stream.read_u8().await;
-            }
-        })
-        .await;
+    let stopping = matches!(request, Request::Stop);
+    let result = control.execute(request, Relay(&mut stream)).await;
+    let stop = stopping && result.is_ok();
     let reply = match result {
         Ok(status) => Reply::Status(Box::new(status)),
         Err(error) => Reply::Error(error.to_string()),
@@ -231,10 +271,13 @@ async fn serve_one(
     // the client consumes the response and closes its end.
     #[cfg(windows)]
     let _ = timeout(IO_TIMEOUT, stream.read_u8()).await;
+    if stop {
+        control.shutdown.notify_one();
+    }
     Ok(())
 }
 
-pub async fn connect(dir: &Path) -> Result<impl AsyncRead + AsyncWrite + Unpin> {
+pub async fn connect(dir: &Path) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
     let file = fs::File::open(dir.join("control.json"))?;
     let address: Address = serde_json::from_reader(std::io::Read::take(file, 256))?;
     Ok(timeout(
@@ -247,30 +290,61 @@ pub async fn connect(dir: &Path) -> Result<impl AsyncRead + AsyncWrite + Unpin> 
 pub async fn remote(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     request: Request,
-    approval: impl FnOnce(&str),
+    mut observer: impl PairingObserver,
 ) -> Result<Status> {
     let pairing = matches!(request, Request::Pair { .. });
     write(&mut stream, &request).await?;
-    let mut reply = timeout(
+    let mut prompted = false;
+    let mut compared = false;
+    let mut reply: Reply = timeout(
         Duration::from_secs(if pairing { 40 } else { 10 }),
         read(&mut stream),
     )
     .await
     .context("Timed out waiting for Sidekick")??;
-    if let Reply::Approval(number) = reply {
-        ensure!(
-            pairing && number.len() == 6 && number.bytes().all(|c| c.is_ascii_digit()),
-            "Invalid pairing confirmation"
-        );
-        approval(&number);
-        reply = timeout(Duration::from_secs(360), read(&mut stream))
-            .await
-            .context("Timed out waiting for approval")??;
-    }
-    match reply {
-        Reply::Status(status) => Ok(*status),
-        Reply::Error(message) => bail!("{message}"),
-        Reply::Approval(_) => bail!("Unexpected pairing confirmation"),
+    loop {
+        match reply {
+            Reply::Status(status) => return Ok(*status),
+            Reply::Error(message) => bail!("{message}"),
+            Reply::Approval(number) => {
+                ensure!(
+                    pairing
+                        && !compared
+                        && number.len() == 6
+                        && number.bytes().all(|c| c.is_ascii_digit()),
+                    "Invalid pairing confirmation"
+                );
+                compared = true;
+                reply = tokio::select! {
+                    biased;
+                    _ = observer.observe(PairingEvent::Approval(number)) => bail!("Pairing cancelled"),
+                    result = timeout(Duration::from_secs(360), read(&mut stream)) => result.context("Timed out waiting for approval")??,
+                };
+            }
+            Reply::FileFallback {
+                reason,
+                timeout_seconds,
+            } => {
+                ensure!(
+                    pairing && !prompted && (1..=120).contains(&timeout_seconds),
+                    "Invalid credential storage prompt"
+                );
+                prompted = true;
+                let consent = timeout(
+                    Duration::from_secs(timeout_seconds),
+                    observer.observe(PairingEvent::FileFallback {
+                        reason,
+                        timeout_seconds,
+                    }),
+                )
+                .await
+                .context("File storage confirmation timed out")?;
+                write(&mut stream, &consent).await?;
+                reply = timeout(Duration::from_secs(40), read(&mut stream))
+                    .await
+                    .context("Timed out waiting for Sidekick")??;
+            }
+        }
     }
 }
 
@@ -314,7 +388,7 @@ mod tests {
             write(&mut server, &Reply::Approval(number.into()))
                 .await
                 .unwrap();
-            let result = remote(client, request, |_| panic!("unexpected comparison")).await;
+            let result = remote(client, request, async |_| panic!("unexpected comparison")).await;
             assert!(result.is_err());
         }
     }

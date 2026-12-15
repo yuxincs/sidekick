@@ -1,16 +1,17 @@
 """Pair the real Sidekick CLI with Home Assistant over a private TLS test server."""
 
 import asyncio
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
 import re
-import signal
 import stat
 import sys
 
 import pytest
 from homeassistant.config_entries import SOURCE_RECONFIGURE
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.sidekick.const import DOMAIN
 from custom_components.sidekick.pairing import digest
@@ -31,11 +32,11 @@ class Sidekick:
         self.url = str(server.make_url("/")).rstrip("/")
         self.ca = server.trust_ca
         self.processes = set()
-        self.agent = None
+        self.launch_requested = False
         self.output = bytearray()
         self.secrets = []
 
-    async def start(self, *args, trusted=True):
+    async def spawn(self, *args, trusted=True):
         env = {k: v for k, v in os.environ.items() if k not in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
         if trusted:
             env["SSL_CERT_FILE"] = self.ca
@@ -59,6 +60,9 @@ class Sidekick:
         assert (process.returncode == 0) == success, stderr.decode(errors="replace")
         return stdout
 
+    async def run(self, *args):
+        return await self.finish(await self.spawn(*args))
+
     async def message(self, process, pattern):
         async with asyncio.timeout(10):
             while line := await process.stderr.readline():
@@ -68,14 +72,27 @@ class Sidekick:
             pytest.fail(f"Sidekick exited before reporting {pattern!r}: {self.output.decode(errors='replace')}")
 
     async def status(self):
-        status = json.loads(await self.finish(await self.start("status", "--json")))
+        status = json.loads(await self.run("status", "--json"))
         assert status["credential_store"] == ("file" if status["paired"] else None)
+        assert (status["pid"] is not None) == status["running"]
         return status
 
-    async def headless(self):
-        self.agent = await self.start("--headless")
-        await self.message(self.agent, b"Sidekick started")
-        assert (await self.status())["running"]
+    async def headless(self, command="--headless"):
+        # Teardown must stop this profile even if the launcher fails to report readiness.
+        self.launch_requested = True
+        launcher = await self.spawn(command, "--json")
+        result = json.loads(await self.finish(launcher))
+        assert result["running"] and result["headless"]
+        assert result["pid"] > 0 and result["pid"] != launcher.pid
+        status = await self.status()
+        assert status["running"] and status["headless"] and status["pid"] == result["pid"]
+        return status
+
+    async def stop(self):
+        await self.run("stop")
+        status = await self.status()
+        assert not status["running"] and status["connection"] == "stopped"
+        return status
 
     async def pair(self, hass, *, trusted=True, reconfigure=None):
         if reconfigure is None:
@@ -88,7 +105,7 @@ class Sidekick:
         self.secrets.extend((code.encode(), code.replace("-", "").encode()))
         # Never touch the macOS Keychain. Exercise Linux's default on first pairing.
         store = ("--credential-store", "file") if sys.platform == "darwin" or reconfigure is not None else ()
-        client = await self.start("pair", self.url, "--code-stdin", *store, trusted=trusted)
+        client = await self.spawn("pair", self.url, "--code-stdin", *store, trusted=trusted)
         client.stdin.write(f"{code}\n".encode())
         await client.stdin.drain()
         if trusted:
@@ -106,18 +123,21 @@ async def cli(tmp_path, pairing_server):
     try:
         yield cli
     finally:
-        for process in cli.processes:
-            if process.returncode is None:
-                if process is cli.agent and sys.platform != "win32":
-                    process.send_signal(signal.SIGINT)
-                else:
-                    process.kill()
-            try:
+        try:
+            # Cancel any unfinished pair client before stopping its daemon.
+            for process in cli.processes:
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+            if cli.launch_requested:
+                await cli.stop()
+        finally:
+            for process in cli.processes:
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
                 stdout, stderr = await asyncio.wait_for(process.communicate(), 5)
-            except TimeoutError:
-                process.kill()
-                stdout, stderr = await process.communicate()
-            cli.output.extend(stdout + stderr)
+                cli.output.extend(stdout + stderr)
     path = cli.directory / "config.json"
     config = await asyncio.to_thread(path.read_bytes) if path.is_file() else b""
     if any(secret in cli.output or secret in config for secret in cli.secrets):
@@ -163,7 +183,7 @@ async def test_cli_cancellation_releases_claim_and_allows_retry(hass, pairing_se
 async def test_cli_approval_live_settings_and_disconnect(hass, pairing_server, cli, running):
     manager, _ = pairing_server
     if running:
-        await cli.headless()
+        await cli.headless("start")
     flow_id, client = await cli.pair(hass)
     approved = await hass.config_entries.flow.async_configure(flow_id, {"verified": True})
     entry = approved["result"]
@@ -200,14 +220,44 @@ async def test_cli_approval_live_settings_and_disconnect(hass, pairing_server, c
             # A fresh agent must authenticate with the persisted choice and original credential.
             await cli.headless()
         await eventually(lambda: entry.runtime_data.connected, timeout=10)
-        await cli.finish(await cli.start("config", "set", "--memory", "on", "--interval", "1"))
+        await cli.run("config", "set", "--memory", "on", "--interval", "1")
         await eventually(lambda: "memory_percent" in entry.runtime_data.data["metrics"])
         status = await cli.status()
         assert status["connection"] == "connected" and "memory_percent" in status["metrics"]
         assert status["exposure"]["memory"] and status["sample_interval_seconds"] == 1
-        await cli.finish(await cli.start("disconnect"))
+        await check_relaunch(hass, cli, entry, status, restart=running)
+        assert digest(await asyncio.to_thread(credential.read_text)) == entry.data["token_hash"]
+        await cli.run("disconnect")
         await eventually(lambda: not entry.runtime_data.connected)
         assert not (await cli.status())["paired"]
         assert not credential.exists()
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def check_relaunch(hass, cli, entry, previous, *, restart):
+    sensor = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_memory_percent")
+    assert sensor and hass.states.get(sensor).state != "unavailable"
+    session = entry.runtime_data.client
+    if restart:
+        current = await cli.headless("restart")
+    else:
+        stopped = await cli.stop()
+        assert stopped["paired"] and stopped["device"]["id"] == entry.unique_id
+        await eventually(lambda: not entry.runtime_data.connected and hass.states.get(sensor).state == "unavailable")
+        assert entry.runtime_data.data["metrics"] == {}
+        await cli.stop()
+        current = await cli.headless("start")
+
+    assert current["pid"] != previous["pid"]
+    assert current["paired"] and current["device"]["id"] == entry.unique_id
+    assert current["exposure"] == previous["exposure"] and current["sample_interval_seconds"] == 1
+    await eventually(
+        lambda: (
+            entry.runtime_data.connected
+            and entry.runtime_data.client is not session
+            and "memory_percent" in entry.runtime_data.data["metrics"]
+            and hass.states.get(sensor).state != "unavailable"
+        ),
+        timeout=10,
+    )
