@@ -195,7 +195,7 @@ pub fn print_status(s: &Status, json: bool) -> Result<()> {
     println!(
         "Sidekick {} on {} ({mode})",
         s.device.version,
-        s.device.name.escape_default()
+        s.device.name.escape_debug()
     );
     println!(
         "Home Assistant   {paired}  {}",

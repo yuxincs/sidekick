@@ -174,6 +174,28 @@ fn login_modes_are_saved_only_in_the_temporary_home() {
     }
 }
 
+#[test]
+fn old_or_busy_agents_never_receive_a_second_writer() {
+    use fs2::FileExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = run(dir, &["status"]);
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join("agent.lock"))
+        .unwrap();
+    lock.try_lock_exclusive().unwrap();
+    let output = cli(dir)
+        .args(["config", "set", "--shutdown", "on"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("restart"));
+    drop(lock);
+    assert_eq!(run(dir, &["status"]), original);
+}
+
 struct Running(Child);
 impl Drop for Running {
     fn drop(&mut self) {

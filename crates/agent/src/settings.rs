@@ -74,10 +74,11 @@ pub fn run(
                 ctx.request_repaint();
             }));
             let (results_tx, results) = mpsc::channel();
-            let mut form = PairForm::default();
-            if let Some(enrollment) = agent.enrollment() {
-                form.url = enrollment.url;
-            }
+            let enrolled_url = agent.enrollment().map(|e| e.url);
+            let form = PairForm {
+                url: enrolled_url.clone().unwrap_or_default(),
+                code: String::new(),
+            };
             // Creation runs on the event loop's main thread, after its native window exists.
             let tray = Tray::new(agent.clone(), config_dir.as_deref())?;
             let mut snapshots = agent.subscribe();
@@ -97,6 +98,7 @@ pub fn run(
                 results_tx,
                 results,
                 form,
+                enrolled_url,
                 busy: false,
                 error: None,
                 quit: false,
@@ -116,6 +118,7 @@ struct Settings {
     results_tx: mpsc::Sender<Result<()>>,
     results: mpsc::Receiver<Result<()>>,
     form: PairForm,
+    enrolled_url: Option<String>,
     busy: bool,
     error: Option<String>,
     quit: bool,
@@ -139,6 +142,17 @@ impl eframe::App for Settings {
         while let Ok(result) = self.results.try_recv() {
             self.busy = false;
             self.error = result.err().map(|e| e.to_string());
+        }
+        // A CLI command can finish pairing while this window is open.
+        if !self.connector.is_pairing() {
+            let url = self.agent.enrollment().map(|e| e.url);
+            if url != self.enrolled_url {
+                if let Some(active) = &url {
+                    self.form.url.clone_from(active);
+                }
+                self.form.code.clear();
+                self.enrolled_url = url;
+            }
         }
         self.tray.sync(&self.connector);
         if !self.quit && ctx.input(|i| i.viewport().close_requested()) {
@@ -231,7 +245,10 @@ impl Settings {
                     .show(ui, |ui| self.pair_fields(ui, p));
                 ui.add_space(6.0);
                 if ui
-                    .add_enabled(!self.busy, egui::Button::new("Disconnect computer"))
+                    .add_enabled(
+                        !self.busy && !self.connector.is_pairing(),
+                        egui::Button::new("Disconnect computer"),
+                    )
                     .clicked()
                 {
                     self.launch(ui.ctx(), |c| async move { c.disconnect().await });
@@ -239,7 +256,7 @@ impl Settings {
             } else {
                 self.pair_fields(ui, p);
             }
-            if self.busy {
+            if self.busy || self.connector.is_pairing() {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -257,7 +274,7 @@ impl Settings {
             p,
         );
         ui.add_space(6.0);
-        ui.add_enabled_ui(!self.busy, |ui| {
+        ui.add_enabled_ui(!self.busy && !self.connector.is_pairing(), |ui| {
             caption(ui, "Home Assistant address", p);
             ui.add(
                 egui::TextEdit::singleline(&mut self.form.url)

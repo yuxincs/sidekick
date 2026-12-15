@@ -68,33 +68,32 @@ impl Control {
         request: Request,
         cancelled: impl AsyncFnOnce(String),
     ) -> Result<Status> {
-        let startup = NativeStartup::new(self.config_override.as_deref());
-        let startup = match request {
+        let startup = || NativeStartup::new(self.config_override.as_deref());
+        match request {
+            Request::Status => {}
+            Request::Configure(patch) => self.agent.configure(patch)?,
+            Request::Pair { url, code } => {
+                self.connector
+                    .pair_until_cancelled(url, code, cancelled)
+                    .await?;
+            }
+            Request::Disconnect => self.connector.disconnect().await?,
             Request::Startup(mode) => {
-                let startup = startup?;
+                let startup = startup()?;
                 if let Some(mode) = mode {
                     startup.set_mode(mode)?;
                 }
-                Some(startup.mode()?)
+                return Ok(self.status(Some(startup.mode()?)));
             }
-            command => {
-                match command {
-                    Request::Configure(patch) => self.agent.configure(patch)?,
-                    Request::Pair { url, code } => {
-                        self.connector
-                            .pair_until_cancelled(url, code, cancelled)
-                            .await?;
-                    }
-                    Request::Disconnect => self.connector.disconnect().await?,
-                    Request::Status => {}
-                    Request::Startup(_) => unreachable!(),
-                }
-                startup.and_then(|s| s.mode()).ok()
-            }
-        };
+        }
+        // A restricted login environment must not block pairing or other settings.
+        Ok(self.status(startup().and_then(|s| s.mode()).ok()))
+    }
+
+    fn status(&self, startup: Option<StartupMode>) -> Status {
         let snapshot = self.agent.subscribe().borrow().clone();
         let enrollment = self.agent.enrollment();
-        Ok(Status {
+        Status {
             device: snapshot.device,
             running: self.running,
             headless: self.headless,
@@ -111,7 +110,7 @@ impl Control {
             metrics: snapshot.metrics,
             sample_interval_seconds: self.agent.sample_interval_seconds(),
             startup,
-        })
+        }
     }
 }
 
@@ -214,7 +213,12 @@ async fn serve_one(
         Ok(status) => Reply::Status(Box::new(status)),
         Err(error) => Reply::Error(error.to_string()),
     };
-    write(&mut stream, &reply).await
+    write(&mut stream, &reply).await?;
+    // Windows named pipes use overlapped I/O. Keep the server end open until
+    // the client consumes the response and closes its end.
+    #[cfg(windows)]
+    let _ = timeout(IO_TIMEOUT, stream.read_u8()).await;
+    Ok(())
 }
 
 pub async fn connect(dir: &Path) -> Result<impl AsyncRead + AsyncWrite + Unpin> {
@@ -254,5 +258,50 @@ pub async fn remote(
         Reply::Status(status) => Ok(*status),
         Reply::Error(message) => bail!("{message}"),
         Reply::Approval(_) => bail!("Unexpected pairing confirmation"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn invalid_or_oversized_commands_are_rejected_before_dispatch() {
+        let (mut client, mut server) = duplex(256);
+        for invalid in [
+            serde_json::json!({"Configure": {"device_id": "another computer"}}),
+            serde_json::json!({"Configure": {"cpu": true, "enrollment": null}}),
+            serde_json::json!({"Pair": {"url": "https://ha", "code": "x", "token": "x"}}),
+            serde_json::json!({"Action": "shutdown"}),
+        ] {
+            write(&mut client, &invalid).await.unwrap();
+            assert!(read::<Request>(&mut server).await.is_err());
+        }
+        client.write_u32(u32::MAX).await.unwrap();
+        drop(client);
+        let error = read::<Request>(&mut server).await.err().unwrap();
+        assert!(error.to_string().contains("Oversized"));
+    }
+
+    #[tokio::test]
+    async fn only_a_valid_pairing_reply_can_prompt_for_approval() {
+        for (request, number) in [
+            (Request::Status, "123456"),
+            (
+                Request::Pair {
+                    url: "https://ha".into(),
+                    code: String::new(),
+                },
+                "12345a",
+            ),
+        ] {
+            let (client, mut server) = duplex(256);
+            write(&mut server, &Reply::Approval(number.into()))
+                .await
+                .unwrap();
+            let result = remote(client, request, |_| panic!("unexpected comparison")).await;
+            assert!(result.is_err());
+        }
     }
 }
