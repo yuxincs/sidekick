@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod audio;
+mod cli;
+mod control;
 mod credentials;
 mod metrics;
 mod power;
@@ -9,22 +11,24 @@ mod startup;
 mod tray;
 
 use anyhow::{Context, Result, bail};
+use clap::Parser;
+use cli::Cli;
+use control::Control;
 use directories::ProjectDirs;
 use fs2::FileExt;
 use host_agent_core::{config::Config, protocol::Identity, service::Agent};
-use std::{fs::OpenOptions, sync::Arc, time::Duration};
+use std::{
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let gui = !args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--help" | "--headless" | "--autostart"));
+    let gui = std::env::args_os().len() == 1;
     #[cfg(target_os = "windows")]
-    if args
-        .iter()
-        .any(|a| matches!(a.as_str(), "--help" | "--headless"))
-    {
+    if !gui && !std::env::args_os().any(|arg| arg == "--autostart") {
         // A GUI executable stays console-free, while explicit CLI use can attach to its parent.
         #[expect(
             unsafe_code,
@@ -38,7 +42,7 @@ fn main() {
             );
         }
     }
-    if let Err(error) = run(args) {
+    if let Err(error) = run(Cli::parse()) {
         eprintln!("Sidekick: {error:#}");
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if gui {
@@ -80,50 +84,131 @@ fn show_error(message: &str) {
     alert.runModal();
 }
 
-fn run(args: Vec<String>) -> Result<()> {
-    if args.iter().any(|a| a == "--help") {
-        println!(
-            "sidekick [--headless] [--config-dir PATH]\nPair through the tray menu: Connection settings."
-        );
-        return Ok(());
+fn run(args: Cli) -> Result<()> {
+    if args.command.is_some() && (args.headless || args.autostart) {
+        bail!("Use --headless separately to run Sidekick after configuring it");
     }
-    let mut config_override = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--headless" | "--autostart" => {}
-            "--config-dir" => {
-                index += 1;
-                config_override = Some(std::path::PathBuf::from(
-                    args.get(index).context("--config-dir needs a path")?,
-                ));
-            }
-            _ => bail!("Unknown option; use --help"),
-        }
-        index += 1;
+    if args.command.is_none() && args.json {
+        bail!("Use sidekick status --json to print the current settings");
     }
-    let dirs =
-        ProjectDirs::from("dev", "HostAgent", "HostAgent").context("No user config directory")?;
-    let config_dir = config_override.unwrap_or_else(|| dirs.config_dir().to_owned());
-    std::fs::create_dir_all(&config_dir)?;
-    let path = config_dir.join("config.json");
+    // Validate all input and prompt for a code before taking the profile lock.
+    let request = args.command.map(cli::Command::request).transpose()?;
+    let dir = match &args.config_dir {
+        Some(path) => path.clone(),
+        None => ProjectDirs::from("dev", "HostAgent", "HostAgent")
+            .context("No user config directory")?
+            .config_dir()
+            .to_owned(),
+    };
+    std::fs::create_dir_all(&dir).context("Could not create the Sidekick profile directory")?;
+    let config_override = args.config_dir.map(|_| dir.canonicalize()).transpose()?;
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(config_dir.join("agent.lock"))?;
-    if let Err(error) = lock.try_lock_exclusive() {
-        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
-            return Ok(());
-        }
-        return Err(error).context("Could not lock agent config");
+        .open(dir.join("agent.lock"))?;
+
+    if let Some(request) = request {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let status = runtime.block_on(async {
+            // A starting agent may still be publishing its address. Another
+            // one-shot command may also briefly own the lock. Retry only before
+            // submission so a pairing or settings change is never replayed.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if try_lock(&lock)? {
+                    let local = open_profile(&dir, config_override, false, false)?;
+                    return local.execute(request, async |number| {
+                        cli::approval(&number);
+                        let _ = tokio::signal::ctrl_c().await;
+                    }).await;
+                }
+                match control::connect(&dir).await {
+                    Ok(stream) => return control::remote(stream, request, cli::approval).await,
+                    Err(error) if tokio::time::Instant::now() >= deadline => {
+                        return Err(error).context("This profile is busy. Wait for any pending command, or restart the running copy with the updated Sidekick binary");
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+        })?;
+        return cli::print_status(&status, args.json);
     }
-    let config = Config::load_or_create(&path)?;
+
+    if !try_lock(&lock)? {
+        if args.headless && !args.autostart {
+            bail!("Sidekick is already running for this profile. Use sidekick status");
+        }
+        return Ok(());
+    }
+
+    let profile = Arc::new(open_profile(&dir, config_override, true, args.headless)?);
     let runtime = tokio::runtime::Runtime::new()?;
-    let id = config.device_id.to_string();
+    let server = {
+        let _guard = runtime.enter();
+        control::Server::bind(&dir).context("Could not start local CLI control")?
+    };
+    let control_task = runtime.spawn(server.serve(profile.clone()));
+    let audio_watcher = runtime.spawn(profile.agent.clone().watch_audio());
+    let sampler = runtime.spawn(profile.agent.clone().watch_metrics());
+    let connection_task = runtime.spawn(profile.connector.clone().run());
+    eprintln!("Sidekick started. Use sidekick status to check the connection.");
+    let result = if args.headless {
+        runtime.block_on(wait_for_shutdown())
+    } else {
+        settings::run(
+            profile.agent.clone(),
+            profile.connector.clone(),
+            runtime.handle().clone(),
+            profile.config_override.clone(),
+        )
+    };
+    control_task.abort();
+    connection_task.abort();
+    sampler.abort();
+    audio_watcher.abort();
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
+fn try_lock(lock: &File) -> Result<bool> {
+    match lock.try_lock_exclusive() {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(false)
+        }
+        Err(error) => Err(error).context("Could not lock agent config"),
+    }
+}
+
+async fn wait_for_shutdown() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+fn open_profile(
+    dir: &Path,
+    config_override: Option<PathBuf>,
+    running: bool,
+    headless: bool,
+) -> Result<Control> {
+    let path = dir.join("config.json");
+    let config = Config::load_or_create(&path)?;
     let identity = Identity {
-        id: id.clone(),
+        id: config.device_id.to_string(),
         name: sysinfo::System::host_name().unwrap_or_else(|| "Host".into()),
         os: std::env::consts::OS.into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -136,23 +221,16 @@ fn run(args: Vec<String>) -> Result<()> {
         Arc::new(power::HostPower),
         Arc::new(audio::HostAudio),
     );
-    let audio_watcher = runtime.spawn(agent.clone().watch_audio());
-    let sampler = runtime.spawn(agent.clone().watch_metrics());
     let connector = host_agent_core::connection::Connector::new(
         agent.clone(),
-        credentials::store(config_dir.clone()),
+        credentials::store(dir.to_owned()),
         false,
     );
-    let connection_task = runtime.spawn(connector.clone().run());
-    eprintln!("Sidekick started; configure through the native settings window.");
-    if args.iter().any(|a| a == "--headless") {
-        runtime.block_on(tokio::signal::ctrl_c())?;
-    } else {
-        settings::run(agent, connector, runtime.handle().clone())?;
-    }
-    connection_task.abort();
-    sampler.abort();
-    audio_watcher.abort();
-    runtime.shutdown_timeout(Duration::from_secs(2));
-    Ok(())
+    Ok(Control {
+        agent,
+        connector,
+        config_override,
+        running,
+        headless,
+    })
 }

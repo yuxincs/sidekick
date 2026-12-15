@@ -1,6 +1,6 @@
 use crate::startup::{NativeStartup, StartupControl};
 use anyhow::Result;
-use host_agent_core::{connection::Connector, service::Agent};
+use host_agent_core::{config::SettingsPatch, connection::Connector, service::Agent};
 use std::sync::Arc;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -95,7 +95,8 @@ impl Tray {
         if event.id == *ui.connection.id() {
             return Event::Settings;
         }
-        let mut next = self.agent.exposure();
+        let original = self.agent.exposure();
+        let mut next = original;
         let flag = if event.id == *ui.cpu.id() {
             &mut next.cpu
         } else if event.id == *ui.memory.id() {
@@ -112,7 +113,7 @@ impl Tray {
             return Event::None;
         };
         *flag = !*flag;
-        if let Err(error) = self.agent.set_exposure(next) {
+        if let Err(error) = self.agent.configure(SettingsPatch::between(original, next)) {
             ui.status.set_text(format!("Settings not saved: {error}"));
         } else {
             ui.status.set_text("Settings saved");
@@ -121,8 +122,8 @@ impl Tray {
         Event::None
     }
 
-    pub fn new(agent: Arc<Agent>) -> Result<Self> {
-        let startup = NativeStartup::new();
+    pub fn new(agent: Arc<Agent>, config_dir: Option<&std::path::Path>) -> Result<Self> {
+        let startup = NativeStartup::new(config_dir);
         let menu = Menu::new();
         let exposure = agent.exposure();
         let status = MenuItem::new("Sidekick — local settings", false, None);

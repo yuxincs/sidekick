@@ -1,0 +1,258 @@
+//! Local configuration shared by one-shot commands and the running agent.
+//! The profile lock always has one writer. No TCP listener or remote actions.
+#[cfg(unix)]
+#[path = "control/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "control/windows.rs"]
+mod platform;
+
+use crate::startup::{NativeStartup, StartupControl, StartupMode};
+use anyhow::{Context, Result, bail, ensure};
+use host_agent_core::{
+    config::{Exposure, SettingsPatch},
+    connection::{Connector, endpoint},
+    protocol::{Identity, Metrics},
+    service::Agent,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    task::JoinSet,
+    time::timeout,
+};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Request {
+    Status,
+    Configure(SettingsPatch),
+    Pair { url: String, code: String },
+    Disconnect,
+    Startup(Option<StartupMode>),
+}
+
+// Explicit allowlist. Never expose Config, Enrollment or the credential store.
+#[derive(Serialize, Deserialize)]
+pub struct Status {
+    pub device: Identity,
+    pub running: bool,
+    pub headless: bool,
+    pub paired: bool,
+    pub url: Option<String>,
+    pub connection: String,
+    pub exposure: Exposure,
+    pub metrics: Metrics,
+    pub sample_interval_seconds: u64,
+    pub startup: Option<StartupMode>,
+}
+
+pub struct Control {
+    pub agent: Arc<Agent>,
+    pub connector: Arc<Connector>,
+    pub config_override: Option<PathBuf>,
+    pub running: bool,
+    pub headless: bool,
+}
+
+impl Control {
+    pub async fn execute(
+        &self,
+        request: Request,
+        cancelled: impl AsyncFnOnce(String),
+    ) -> Result<Status> {
+        let startup = NativeStartup::new(self.config_override.as_deref());
+        let startup = match request {
+            Request::Startup(mode) => {
+                let startup = startup?;
+                if let Some(mode) = mode {
+                    startup.set_mode(mode)?;
+                }
+                Some(startup.mode()?)
+            }
+            command => {
+                match command {
+                    Request::Configure(patch) => self.agent.configure(patch)?,
+                    Request::Pair { url, code } => {
+                        self.connector
+                            .pair_until_cancelled(url, code, cancelled)
+                            .await?;
+                    }
+                    Request::Disconnect => self.connector.disconnect().await?,
+                    Request::Status => {}
+                    Request::Startup(_) => unreachable!(),
+                }
+                startup.and_then(|s| s.mode()).ok()
+            }
+        };
+        let snapshot = self.agent.subscribe().borrow().clone();
+        let enrollment = self.agent.enrollment();
+        Ok(Status {
+            device: snapshot.device,
+            running: self.running,
+            headless: self.headless,
+            paired: enrollment.is_some(),
+            url: enrollment
+                .map(|e| e.url)
+                .filter(|url| endpoint(url, "", false).is_ok()),
+            connection: if self.running {
+                self.connector.subscribe().borrow().phase.clone()
+            } else {
+                "stopped".into()
+            },
+            exposure: snapshot.exposure,
+            metrics: snapshot.metrics,
+            sample_interval_seconds: self.agent.sample_interval_seconds(),
+            startup,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Address {
+    id: Uuid,
+    pid: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    Approval(String),
+    Status(Box<Status>),
+    Error(String),
+}
+
+const MAX_FRAME: usize = 16 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+    let size = stream.read_u32().await? as usize;
+    ensure!(size <= MAX_FRAME, "Oversized Sidekick control message");
+    let mut data = vec![0; size];
+    stream.read_exact(&mut data).await?;
+    serde_json::from_slice(&data).context("Invalid Sidekick control message")
+}
+
+async fn write(stream: &mut (impl AsyncWrite + Unpin), message: &impl Serialize) -> Result<()> {
+    let data = serde_json::to_vec(message)?;
+    ensure!(
+        data.len() <= MAX_FRAME,
+        "Oversized Sidekick control message"
+    );
+    timeout(IO_TIMEOUT, async {
+        stream.write_u32(data.len() as u32).await?;
+        stream.write_all(&data).await?;
+        stream.flush().await
+    })
+    .await??;
+    Ok(())
+}
+
+pub struct Server {
+    listener: platform::Listener,
+    path: PathBuf,
+}
+
+impl Server {
+    // Called only by the process holding the exclusive profile lock.
+    pub fn bind(dir: &Path) -> Result<Self> {
+        let address = Address {
+            id: Uuid::new_v4(),
+            pid: std::process::id(),
+        };
+        let listener = platform::Listener::bind(address.id)?;
+        let path = dir.join("control.json");
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, &address)?;
+        file.persist(&path)?;
+        Ok(Self { listener, path })
+    }
+
+    pub async fn serve(mut self, control: Arc<Control>) {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(_) = clients.join_next(), if !clients.is_empty() => {},
+                result = self.listener.accept(), if clients.len() < 16 => {
+                    match result {
+                        Ok(stream) => { clients.spawn(serve_one(control.clone(), stream)); }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+async fn serve_one(
+    control: Arc<Control>,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+) -> Result<()> {
+    let request = timeout(IO_TIMEOUT, read(&mut stream)).await??;
+    let result = control
+        .execute(request, async |number| {
+            if write(&mut stream, &Reply::Approval(number)).await.is_ok() {
+                // One request per connection. EOF, read error or extra input cancels
+                // an unapproved attempt when its CLI process exits.
+                let _ = stream.read_u8().await;
+            }
+        })
+        .await;
+    let reply = match result {
+        Ok(status) => Reply::Status(Box::new(status)),
+        Err(error) => Reply::Error(error.to_string()),
+    };
+    write(&mut stream, &reply).await
+}
+
+pub async fn connect(dir: &Path) -> Result<impl AsyncRead + AsyncWrite + Unpin> {
+    let file = fs::File::open(dir.join("control.json"))?;
+    let address: Address = serde_json::from_reader(std::io::Read::take(file, 256))?;
+    Ok(timeout(
+        Duration::from_secs(3),
+        platform::connect(address.id, address.pid),
+    )
+    .await??)
+}
+
+pub async fn remote(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    request: Request,
+    approval: impl FnOnce(&str),
+) -> Result<Status> {
+    let pairing = matches!(request, Request::Pair { .. });
+    write(&mut stream, &request).await?;
+    let mut reply = timeout(
+        Duration::from_secs(if pairing { 40 } else { 10 }),
+        read(&mut stream),
+    )
+    .await
+    .context("Timed out waiting for Sidekick")??;
+    if let Reply::Approval(number) = reply {
+        ensure!(
+            pairing && number.len() == 6 && number.bytes().all(|c| c.is_ascii_digit()),
+            "Invalid pairing confirmation"
+        );
+        approval(&number);
+        reply = timeout(Duration::from_secs(360), read(&mut stream))
+            .await
+            .context("Timed out waiting for approval")??;
+    }
+    match reply {
+        Reply::Status(status) => Ok(*status),
+        Reply::Error(message) => bail!("{message}"),
+        Reply::Approval(_) => bail!("Unexpected pairing confirmation"),
+    }
+}

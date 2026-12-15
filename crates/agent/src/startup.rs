@@ -1,123 +1,160 @@
 //! Per-user login registration. Never registers automatically or elevates privileges.
 use anyhow::{Context, Result, ensure};
-#[cfg(any(test, not(target_os = "windows")))]
-use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
+use std::{io, path::Path};
 
 const ID: &str = "dev.HostAgent.HostAgent";
+#[cfg(target_os = "windows")]
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupMode {
+    Off,
+    Tray,
+    Headless,
+}
 
 pub trait StartupControl {
-    fn is_enabled(&self) -> Result<bool>;
-    fn set_enabled(&self, enabled: bool) -> Result<()>;
+    fn mode(&self) -> Result<StartupMode>;
+    fn set_mode(&self, mode: StartupMode) -> Result<()>;
+
+    fn is_enabled(&self) -> Result<bool> {
+        Ok(self.mode()? != StartupMode::Off)
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_mode(if enabled {
+            StartupMode::Tray
+        } else {
+            StartupMode::Off
+        })
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
 pub struct NativeStartup {
+    #[cfg(not(target_os = "windows"))]
     path: PathBuf,
-    content: String,
+    tray: String,
+    headless: String,
 }
 
-#[cfg(target_os = "windows")]
-pub struct NativeStartup {
-    command: String,
+fn startup_path(path: &Path) -> Result<&str> {
+    ensure!(path.is_absolute(), "Startup requires an absolute path");
+    let value = path.to_str().context("Startup requires a UTF-8 path")?;
+    ensure!(
+        !value.chars().any(char::is_control),
+        "Startup path contains control characters"
+    );
+    #[cfg(target_os = "windows")]
+    ensure!(
+        !value.contains('"'),
+        "Invalid quote in Windows startup path"
+    );
+    Ok(value)
 }
 
 impl NativeStartup {
-    pub fn new() -> Result<Self> {
+    pub fn new(config_dir: Option<&Path>) -> Result<Self> {
         let executable = std::env::current_exe()?.canonicalize()?;
-        let path = executable
-            .to_str()
-            .context("Startup requires a UTF-8 executable path")?;
-        ensure!(
-            !path.chars().any(char::is_control),
-            "Startup path contains control characters"
-        );
+        let executable = startup_path(&executable)?;
+        let config_dir = config_dir.map(startup_path).transpose()?;
         #[cfg(target_os = "macos")]
-        {
-            ensure!(
-                !path.contains("/AppTranslocation/") && !path.starts_with("/Volumes/"),
-                "Move Sidekick to Applications before enabling Start at login"
-            );
-            let dirs = directories::BaseDirs::new().context("No user directory")?;
-            Ok(Self {
-                path: dirs
-                    .home_dir()
-                    .join("Library/LaunchAgents")
-                    .join(format!("{ID}.plist")),
-                content: launch_agent(path),
-            })
-        }
+        ensure!(
+            !executable.contains("/AppTranslocation/") && !executable.starts_with("/Volumes/"),
+            "Move Sidekick to Applications before enabling Start at login"
+        );
+        #[cfg(not(target_os = "windows"))]
+        let dirs = directories::BaseDirs::new().context("No user directory")?;
+        #[cfg(target_os = "macos")]
+        let registration = launch_agent;
         #[cfg(target_os = "linux")]
-        {
-            let dirs = directories::BaseDirs::new().context("No user config directory")?;
-            Ok(Self {
-                path: dirs
-                    .config_dir()
-                    .join("autostart")
-                    .join(format!("{ID}.desktop")),
-                content: desktop_entry(path),
-            })
-        }
+        let registration = desktop_entry;
         #[cfg(target_os = "windows")]
-        {
-            Ok(Self {
-                command: windows_command(path),
-            })
+        let registration = windows_command;
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            path: dirs
+                .home_dir()
+                .join("Library/LaunchAgents")
+                .join(format!("{ID}.plist")),
+            #[cfg(target_os = "linux")]
+            path: dirs
+                .config_dir()
+                .join("autostart")
+                .join(format!("{ID}.desktop")),
+            tray: registration(executable, config_dir, false),
+            headless: registration(executable, config_dir, true),
+        })
+    }
+}
+
+impl StartupControl for NativeStartup {
+    fn mode(&self) -> Result<StartupMode> {
+        match self.read() {
+            Ok(content) if content == self.tray => Ok(StartupMode::Tray),
+            Ok(content) if content == self.headless => Ok(StartupMode::Headless),
+            Ok(_) => Ok(StartupMode::Off),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(StartupMode::Off),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn set_mode(&self, mode: StartupMode) -> Result<()> {
+        match mode {
+            StartupMode::Tray => self.write(&self.tray),
+            StartupMode::Headless => self.write(&self.headless),
+            // One registration per user. Leave another profile's entry alone.
+            StartupMode::Off if self.mode()? == StartupMode::Off => Ok(()),
+            StartupMode::Off => match self.remove() {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            },
         }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-impl StartupControl for NativeStartup {
-    fn is_enabled(&self) -> Result<bool> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(content) => Ok(content == self.content),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+impl NativeStartup {
+    fn read(&self) -> io::Result<String> {
+        std::fs::read_to_string(&self.path)
     }
-    fn set_enabled(&self, enabled: bool) -> Result<()> {
-        if enabled {
-            atomic_write(&self.path, self.content.as_bytes())
-        } else {
-            match std::fs::remove_file(&self.path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error.into()),
-            }
-        }
+
+    fn write(&self, content: &str) -> Result<()> {
+        atomic_write(&self.path, content.as_bytes())
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        std::fs::remove_file(&self.path)
     }
 }
 
 #[cfg(target_os = "windows")]
-impl StartupControl for NativeStartup {
-    fn is_enabled(&self) -> Result<bool> {
+impl NativeStartup {
+    fn read(&self) -> io::Result<String> {
         use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-        match RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-        {
-            Ok(key) => match key.get_value::<String, _>(ID) {
-                Ok(value) => Ok(value == self.command),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error.into()),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(RUN_KEY)?
+            .get_value(ID)
     }
-    fn set_enabled(&self, enabled: bool) -> Result<()> {
+
+    fn write(&self, content: &str) -> Result<()> {
         use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
-            .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?;
-        if enabled {
-            key.set_value(ID, &self.command)?;
-        } else if let Err(error) = key.delete_value(ID)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(error.into());
-        }
+        validate_windows_command(content)?;
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+        key.set_value(ID, &content)?;
         Ok(())
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        use winreg::{
+            RegKey,
+            enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+        };
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)?
+            .delete_value(ID)
     }
 }
 
@@ -133,25 +170,58 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn login_arguments(
+    path: &str,
+    config_dir: Option<&str>,
+    headless: bool,
+    encode: impl Fn(&str) -> String,
+) -> Vec<String> {
+    let mut args = vec![encode(path), "--autostart".into()];
+    if headless {
+        args.push("--headless".into());
+    }
+    if let Some(dir) = config_dir {
+        args.push("--config-dir".into());
+        args.push(encode(dir));
+    }
+    args
+}
+
 #[cfg(any(test, target_os = "windows"))]
-fn windows_command(path: &str) -> String {
-    format!("\"{path}\" --autostart")
+fn windows_command(path: &str, config_dir: Option<&str>, headless: bool) -> String {
+    login_arguments(path, config_dir, headless, |path| {
+        // Double trailing backslashes before the closing quote (e.g. a drive root).
+        let trailing = &path[path.trim_end_matches('\\').len()..];
+        format!("\"{path}{trailing}\"")
+    })
+    .join(" ")
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn validate_windows_command(command: &str) -> Result<()> {
+    ensure!(
+        command.encode_utf16().count() <= 260,
+        "Windows limits login commands to 260 characters. Use a shorter executable or config path."
+    );
+    Ok(())
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn launch_agent(path: &str) -> String {
-    let escaped = path
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;");
+fn launch_agent(path: &str, config_dir: Option<&str>, headless: bool) -> String {
+    let arguments = login_arguments(path, config_dir, headless, |path| {
+        path.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    })
+    .join("</string><string>");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>{ID}</string>
-<key>ProgramArguments</key><array><string>{escaped}</string><string>--autostart</string></array>
+<key>ProgramArguments</key><array><string>{arguments}</string></array>
 <key>RunAtLoad</key><true/>
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>
@@ -160,44 +230,93 @@ fn launch_agent(path: &str) -> String {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn desktop_entry(path: &str) -> String {
+fn desktop_entry(path: &str, config_dir: Option<&str>, headless: bool) -> String {
     // Exec quoting is parsed after .desktop string unescaping (two escaping levels).
-    let quoted = path
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('`', "\\`")
-        .replace('$', "\\$")
-        .replace('%', "%%")
-        .replace('\\', "\\\\");
+    let command = login_arguments(path, config_dir, headless, |path| {
+        let quoted = path
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('`', "\\`")
+            .replace('$', "\\$")
+            .replace('%', "%%")
+            .replace('\\', "\\\\");
+        format!("\"{quoted}\"")
+    })
+    .join(" ");
     format!(
-        "[Desktop Entry]\nType=Application\nName=Sidekick\nExec=\"{quoted}\" --autostart\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=Sidekick\nExec={command}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_rejects_ambiguous_or_multiline_paths() {
+        assert!(startup_path(Path::new("relative")).is_err());
+        let absolute = std::env::temp_dir().join("config\nmore");
+        assert!(startup_path(&absolute).is_err());
+    }
+
     #[test]
     fn mac_registration_is_valid_xml_and_preserves_special_paths() {
         let path = "/Applications/A & B <test>/Sidekick.app/Contents/MacOS/sidekick";
-        let value = plist::Value::from_reader(std::io::Cursor::new(launch_agent(path))).unwrap();
+        let value =
+            plist::Value::from_reader(std::io::Cursor::new(launch_agent(path, None, false)))
+                .unwrap();
         let dictionary = value.as_dictionary().unwrap();
         let arguments = dictionary["ProgramArguments"].as_array().unwrap();
+        assert_eq!(arguments.len(), 2);
         assert_eq!(arguments[0].as_string(), Some(path));
         assert_eq!(arguments[1].as_string(), Some("--autostart"));
         assert_eq!(dictionary["RunAtLoad"].as_boolean(), Some(true));
         assert!(!dictionary.contains_key("KeepAlive")); // Quit must stay quit for this login session.
     }
+
+    #[test]
+    fn mac_headless_arguments_keep_the_config_directory_intact() {
+        let path = "/Applications/Sidekick.app/Contents/MacOS/sidekick";
+        let config = "/Users/李/Sidekick's \"A & B\" <dir>";
+        let xml = launch_agent(path, Some(config), true);
+        let value = plist::Value::from_reader(std::io::Cursor::new(xml)).unwrap();
+        let arguments = value.as_dictionary().unwrap()["ProgramArguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            arguments,
+            [path, "--autostart", "--headless", "--config-dir", config]
+        );
+    }
+
     #[test]
     fn windows_paths_are_quoted_and_have_only_the_startup_flag() {
         assert_eq!(
-            windows_command(r"C:\Users\A B\Sidekick\sidekick.exe"),
+            windows_command(r"C:\Users\A B\Sidekick\sidekick.exe", None, false),
             r#""C:\Users\A B\Sidekick\sidekick.exe" --autostart"#
         );
     }
+
+    #[test]
+    fn windows_handles_extended_paths_and_a_trailing_backslash() {
+        assert_eq!(
+            windows_command(r"\\?\C:\A B\sidekick.exe", Some(r"\\?\C:\李 家\"), true),
+            r#""\\?\C:\A B\sidekick.exe" --autostart --headless --config-dir "\\?\C:\李 家\\""#
+        );
+    }
+
+    #[test]
+    fn windows_checks_the_entire_command_in_utf16_units() {
+        assert!(validate_windows_command(&"🦀".repeat(130)).is_ok());
+        assert!(validate_windows_command(&format!("{}a", "🦀".repeat(130))).is_err());
+    }
+
     #[test]
     fn linux_exec_uses_both_desktop_escaping_levels() {
-        let entry = desktop_entry("/home/a b/$cash%/back`tick/sidekick");
+        let entry = desktop_entry("/home/a b/$cash%/back`tick/sidekick", None, false);
         let exec = entry
             .lines()
             .find_map(|line| line.strip_prefix("Exec="))
@@ -215,6 +334,17 @@ mod tests {
             .replace("%%", "%");
         assert_eq!(decoded, "/home/a b/$cash%/back`tick/sidekick");
     }
+
+    #[test]
+    fn linux_headless_escapes_the_config_directory_too() {
+        let entry = desktop_entry("/opt/sidekick", Some(r#"/home/李 "quoted" $name%\"#), true);
+        let expected = concat!(
+            r#"Exec="/opt/sidekick" --autostart --headless --config-dir "#,
+            r#""/home/李 \\"quoted\\" \\$name%%\\\\""#
+        );
+        assert!(entry.lines().any(|line| line == expected));
+    }
+
     #[test]
     fn atomic_registration_replaces_old_content() {
         let dir = tempfile::tempdir().unwrap();
@@ -223,19 +353,41 @@ mod tests {
         atomic_write(&file, b"new path").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new path");
     }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn enabling_and_disabling_use_only_a_temporary_registration() {
         let dir = tempfile::tempdir().unwrap();
         let registration = NativeStartup {
             path: dir.path().join("login/agent"),
-            content: "test".into(),
+            tray: "test".into(),
+            headless: "test --headless".into(),
         };
         assert!(!registration.is_enabled().unwrap());
         registration.set_enabled(true).unwrap();
+        assert_eq!(registration.mode().unwrap(), StartupMode::Tray);
+        registration.set_mode(StartupMode::Headless).unwrap();
+        assert_eq!(registration.mode().unwrap(), StartupMode::Headless);
         assert!(registration.is_enabled().unwrap());
         registration.set_enabled(false).unwrap();
         registration.set_enabled(false).unwrap();
         assert!(!registration.is_enabled().unwrap());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn disabling_keeps_another_profiles_login_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = |config| NativeStartup {
+            path: dir.path().join("login/agent"),
+            tray: desktop_entry("/opt/sidekick", config, false),
+            headless: desktop_entry("/opt/sidekick", config, true),
+        };
+        let first = profile(Some("/home/李/config"));
+        let other = profile(None);
+        first.set_mode(StartupMode::Headless).unwrap();
+        assert_eq!(other.mode().unwrap(), StartupMode::Off);
+        other.set_mode(StartupMode::Off).unwrap();
+        assert_eq!(first.mode().unwrap(), StartupMode::Headless);
     }
 }

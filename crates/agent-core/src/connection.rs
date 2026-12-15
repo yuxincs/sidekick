@@ -54,6 +54,10 @@ pub struct Connector {
 }
 
 pub fn endpoint(base: &str, path: &str, allow_loopback_http: bool) -> Result<String> {
+    ensure!(
+        !base.chars().any(char::is_control),
+        "Invalid control character in address"
+    );
     let mut url = Url::parse(base).context("Enter a full Home Assistant HTTPS address")?;
     ensure!(
         url.username().is_empty()
@@ -80,6 +84,18 @@ pub fn endpoint(base: &str, path: &str, allow_loopback_http: bool) -> Result<Str
     Ok(url.into())
 }
 
+pub fn pairing_code(input: &str) -> Result<String> {
+    let code = input.trim().replace('-', "").to_ascii_uppercase();
+    ensure!(
+        code.len() == 16
+            && code
+                .bytes()
+                .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c)),
+        "Enter the 16-character pairing code shown in Home Assistant"
+    );
+    Ok(code)
+}
+
 impl Connector {
     /// The insecure switch is for explicit loopback-only test harnesses; desktop callers pass false.
     pub fn new(
@@ -87,10 +103,21 @@ impl Connector {
         store: Arc<dyn CredentialStore>,
         allow_loopback_http: bool,
     ) -> Arc<Self> {
+        let url = agent.enrollment().map(|e| e.url);
         let (status, _) = watch::channel(ConnectionStatus {
-            phase: "unpaired".into(),
-            message: "Connect this computer to Home Assistant".into(),
-            url: None,
+            phase: if url.is_some() {
+                "connecting"
+            } else {
+                "unpaired"
+            }
+            .into(),
+            message: if url.is_some() {
+                "Connecting to Home Assistant…"
+            } else {
+                "Connect this computer to Home Assistant"
+            }
+            .into(),
+            url,
             comparison: None,
         });
         let (changed, _) = watch::channel(0);
@@ -122,22 +149,37 @@ impl Connector {
     }
 
     pub async fn pair(&self, base: String, code: String) -> Result<()> {
+        self.pair_until_cancelled(base, code, async |_| std::future::pending().await)
+            .await
+    }
+
+    /// The observer receives the comparison number and stays pending until the
+    /// caller goes away. Only cancel while awaiting approval. Once a credential
+    /// arrives, always finish the save and acknowledgement or roll back.
+    pub async fn pair_until_cancelled(
+        &self,
+        base: String,
+        code: String,
+        cancelled: impl AsyncFnOnce(String),
+    ) -> Result<()> {
         let _guard = self
             .pairing
             .try_lock()
             .map_err(|_| anyhow::anyhow!("A pairing attempt is already in progress"))?;
-        let result = self.pair_inner(base.clone(), code).await;
+        let result = self.pair_inner(base.clone(), code, cancelled).await;
         if let Err(error) = &result {
             self.report("error", &error.to_string(), None, Some(base));
         }
         result
     }
-    async fn pair_inner(&self, base: String, code: String) -> Result<()> {
+    async fn pair_inner(
+        &self,
+        base: String,
+        code: String,
+        cancelled: impl AsyncFnOnce(String),
+    ) -> Result<()> {
         let target = endpoint(base.trim(), "/api/sidekick/pair", self.allow_loopback_http)?;
-        ensure!(
-            (16..=32).contains(&code.len()) && code.is_ascii(),
-            "Enter the pairing code shown in Home Assistant"
-        );
+        let code = pairing_code(&code)?;
         self.report(
             "pairing",
             "Connecting securely to Home Assistant…",
@@ -164,10 +206,14 @@ impl Connector {
         self.report(
             "approval",
             "Compare this number in Home Assistant, then approve the computer",
-            Some(comparison),
+            Some(comparison.clone()),
             Some(base.clone()),
         );
-        let credential = receive_json(&mut socket, Duration::from_secs(300)).await?;
+        let credential = tokio::select! {
+            biased;
+            _ = cancelled(comparison) => bail!("Pairing cancelled"),
+            result = receive_json(&mut socket, Duration::from_secs(300)) => result?,
+        };
         ensure!(
             credential["type"] == "credential" && credential["device_id"] == device.id,
             "Pairing rejected or device identity mismatch"

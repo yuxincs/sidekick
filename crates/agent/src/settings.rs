@@ -2,10 +2,11 @@
 mod theme;
 
 use crate::tray::{Event, Tray};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use eframe::egui::{self, RichText, ViewportCommand};
 use host_agent_core::{
-    connection::{Connector, endpoint},
+    config::SettingsPatch,
+    connection::{Connector, endpoint, pairing_code},
     service::Agent,
 };
 use std::{
@@ -25,15 +26,7 @@ impl PairForm {
     fn request(&self) -> Result<(String, String)> {
         let url = self.url.trim().to_owned();
         endpoint(&url, "/api/sidekick/pair", false)?;
-        let code = self.code.trim().replace('-', "").to_ascii_uppercase();
-        ensure!(
-            code.len() == 16
-                && code
-                    .bytes()
-                    .all(|c| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&c)),
-            "Enter the 16-character pairing code shown in Home Assistant"
-        );
-        Ok((url, code))
+        Ok((url, pairing_code(&self.code)?))
     }
 }
 
@@ -62,7 +55,12 @@ fn native_options(paired: bool) -> eframe::NativeOptions {
     }
 }
 
-pub fn run(agent: Arc<Agent>, connector: Arc<Connector>, runtime: Handle) -> Result<()> {
+pub fn run(
+    agent: Arc<Agent>,
+    connector: Arc<Connector>,
+    runtime: Handle,
+    config_dir: Option<std::path::PathBuf>,
+) -> Result<()> {
     let options = native_options(agent.enrollment().is_some());
     eframe::run_native(
         "Sidekick",
@@ -81,7 +79,7 @@ pub fn run(agent: Arc<Agent>, connector: Arc<Connector>, runtime: Handle) -> Res
                 form.url = enrollment.url;
             }
             // Creation runs on the event loop's main thread, after its native window exists.
-            let tray = Tray::new(agent.clone())?;
+            let tray = Tray::new(agent.clone(), config_dir.as_deref())?;
             let mut snapshots = agent.subscribe();
             let repaint_ctx = cc.egui_ctx.clone();
             let repaint = runtime.spawn(async move {
@@ -308,6 +306,7 @@ impl Settings {
                 let current = snapshots.borrow();
                 (current.exposure, current.metrics.clone())
             };
+            let original = exposure;
             let mut changed = false;
             for (title, enabled, reading, unit) in [
                 ("CPU usage", &mut exposure.cpu, metrics.cpu_percent, "%"),
@@ -366,7 +365,11 @@ impl Settings {
                 &mut exposure.shutdown,
                 p,
             );
-            if changed && let Err(e) = self.agent.set_exposure(exposure) {
+            if changed
+                && let Err(e) = self
+                    .agent
+                    .configure(SettingsPatch::between(original, exposure))
+            {
                 self.error = Some(format!("Settings not saved: {e}"));
             }
         });
