@@ -22,4 +22,4 @@ Icon=host-agent
 Terminal=false
 Categories=Utility;System;
 EOF
-printf 'Installed to %s\nLaunch Sidekick from your applications menu. Enable Start at login from its tray.\n' "$install_dir"
+printf 'Installed to %s\nLaunch Sidekick from your applications menu or run "%s/sidekick" --help for CLI setup.\n' "$install_dir" "$install_dir"

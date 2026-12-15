@@ -20,7 +20,7 @@ Sidekick uses a one-time pairing code and administrator approval in Home Assista
 1. In Marketplace/HACS, add `https://github.com/yuxincs/sidekick` as a custom repository of type **Integration**, then install Sidekick and restart Home Assistant. Alternatively, extract the integration archive into your Home Assistant configuration directory so `custom_components/sidekick` exists, then restart. Install the desktop app separately on each computer.
 2. Make sure your Home Assistant HTTPS address works with a trusted certificate, either on HASS itself or through a TLS reverse proxy. With a proxy, configure Home Assistant's trusted proxies and forwarded headers correctly. Both pairing and device endpoints reject plain HTTP.
 3. In **Settings → Devices & services → Add integration → Sidekick**, a four-group pairing code appears. It expires after five minutes.
-4. Launch Sidekick. Its first launch opens a native Connection settings window; you can also open it from the S tray/menu-bar icon. Enter your HASS HTTPS address and the pairing code.
+4. For a terminal or server, follow [command-line setup](#command-line-and-headless-setup). For desktop setup, launch Sidekick. Its first launch opens a native Connection settings window; you can also open it from the S tray/menu-bar icon. Enter your HASS HTTPS address and the pairing code.
 5. Sidekick displays a six-digit confirmation number. Return to the HASS flow, select Submit, verify the computer and matching number, check the confirmation box, and approve.
 6. The credential is saved, and Sidekick connects automatically. Choose what to share or allow in **Connection settings → Sharing & controls** or the tray.
 
@@ -29,6 +29,46 @@ The integration creates CPU and RAM usage sensors, CPU and GPU temperature senso
 Home Assistant may be on a hostname or IP, but the certificate must match that address. Private CAs can be trusted through your OS certificate store. There is no option to disable certificate verification or pair over plaintext LAN connections. One Sidekick installation connects to one Home Assistant instance at a time.
 
 The integration bundles Sidekick’s S icon in standard and high-resolution sizes. Home Assistant 2026.3 or later displays this local branding; earlier supported versions continue to work without it. After updating the integration, restart Home Assistant to load the branding.
+
+## Command line and headless setup
+
+You can pair and configure Sidekick without a desktop session. Run the commands as the account that will run Sidekick. Use the same executable and profile for each step.
+
+| Platform | Executable to use for `sidekick` below |
+| --- | --- |
+| macOS | `/Applications/Sidekick.app/Contents/MacOS/sidekick` |
+| Windows | The downloaded `.exe` in PowerShell, for example `.\sidekick.exe` if renamed |
+| Linux | `/usr/bin/sidekick` for the Debian package, `~/.local/share/host-agent/sidekick` for a default per-user install, or `./sidekick` in the extracted folder |
+
+Start the [Home Assistant pairing flow](#pair-a-computer) to get a code, then run the following command with your Home Assistant address.
+
+```sh
+sidekick pair https://ha.example.com:8123
+```
+
+Enter the code at the hidden prompt. Compare the six digits printed in the terminal with Home Assistant and approve only if they match. For scripts, pipe a single line from a secret source into `sidekick pair https://ha.example.com:8123 --code-stdin`. The code stays out of the argument list. Approval in Home Assistant is still required. Running `pair` again supports Home Assistant’s **Reconfigure** flow.
+
+```sh
+sidekick config set --cpu on --memory on --interval 5
+sidekick config set --cpu-temperature on --gpu-temperature on
+sidekick config set --audio off --shutdown off
+sidekick status --json
+sidekick --headless
+```
+
+Each `config set` saves the supplied options together and leaves all others unchanged. Use `on` or `off` for permissions and 1–3600 seconds for `--interval`. Audio includes mute state and control. Shutdown grants permission for future Home Assistant requests. All permissions default to off.
+
+| Command | Effect |
+| --- | --- |
+| `sidekick status` or `sidekick config show` | Show pairing, connection, settings, and any live readings. Add `--json` to any configuration command for machine-readable output. |
+| `sidekick --headless` | Run in the foreground without the tray or settings window. Stop with Ctrl+C. |
+| `sidekick startup` | Show the current user’s login mode for this profile. |
+| `sidekick startup headless` | Start without the tray at the next desktop login. Use `startup tray` for the tray or `startup off` to disable it. |
+| `sidekick disconnect` | Clear local pairing and delete the saved credential. [Revoke the pairing](#revoke-disconnect-or-pair-again) in Home Assistant if it is no longer needed. |
+
+The tray and headless modes apply CLI changes immediately through a local Unix socket or Windows named pipe restricted to the same OS account. No inbound network port is opened. When Sidekick is stopped, commands save settings and exit. Start it with `sidekick` or `sidekick --headless` to keep sending updates. Use `sidekick --help` and `sidekick config set --help` for details.
+
+To isolate a profile, pass `--config-dir PATH` on every invocation, including startup registration. For example, `sidekick --config-dir ~/sidekick-server startup headless` records that directory for future logins. Only one profile can start automatically per user. Login registration requires a desktop login session. On a server without one, run `sidekick --headless` under the same account using your service manager. OS credential stores and audio devices must be accessible to that account.
 
 ## Desktop apps and startup
 
@@ -77,7 +117,7 @@ HASS generates a random 256-bit device credential using Python secrets. Only its
 
 Production device connections always use WSS, system-trusted roots, and normal hostname verification. Revocation closes active sessions; invalid credentials stop retrying until re-pairing. Incoming snapshots and action results have size, schema, and device-identity checks. Shutdown and mute/unmute are allowlisted and checked locally on every invocation. Native WebSocket libraries and TLS implement the transport; no custom cryptography is used.
 
-Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio and temperature adapters, Windows Credential Manager, and Windows console/error-dialog calls. Clippy requires each unsafe block to explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
+Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio and temperature adapters, Windows Credential Manager, Windows named pipe security, and Windows console/error-dialog calls. Clippy requires each unsafe block to explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
 
 ## Architecture
 
@@ -90,6 +130,9 @@ crates/agent-core/
   service.rs        provider interfaces, permission checks, action deduplication
   protocol.rs       snapshot and action DTOs
 crates/agent/
+  cli.rs            commands, hidden pairing prompt and status output
+  control.rs        configuration requests for stopped and running profiles
+  control/          same-user Unix socket and Windows named pipe adapters
   credentials.rs    Keychain / Credential Manager / Linux fallback
   settings.rs       native settings, pairing, permissions, startup
   tray.rs           native tray and startup controls
@@ -129,6 +172,8 @@ uv run ruff format --check custom_components tests scripts
 uv run pytest -q
 ```
 
+CLI tests exercise offline and live configuration, concurrent edits, login modes, cancellation, and TLS verification in temporary profiles. Successful CLI credential storage is tested on Linux using private temporary files.
+
 The test agent is a loopback-only test harness with deterministic metrics and harmless fake power and audio backends. Tests cover the real Rust client and HASS pairing/config-flow/entity lifecycle, TLS trust and rejection, native pairing input validation, audio permissions and state, approval failures, expired/reused codes, wrong-device credentials, reconnects, revocation, and stale actions. Audio tests cover event delivery without metrics ticks, permission changes, stale in-flight reads, device rebinding, stream failure/recovery, and Linux event filtering. No test requests a real OS shutdown, changes host audio, or modifies the user's startup settings.
 
 For a read-only temperature check, run `cargo test -p sidekick --bin sidekick native_temperatures -- --ignored --nocapture`. This checks CPU and GPU sensors separately and together without changing settings or sending readings to Home Assistant.
@@ -137,7 +182,7 @@ For an opt-in GPU smoke check, run `cargo test -p sidekick --test render -- --ig
 
 For a read-only native audio check, run `cargo run -p sidekick --example audio_watch -- 30` and change mute using your keyboard or system settings. It prints subscription updates and detaches after 30 seconds; it never changes audio itself.
 
-Run `cargo run -p sidekick` for the tray, or `sidekick --headless --config-dir PATH`. Headless mode runs an existing enrollment without a settings window or tray; pair and configure through the desktop app first. Release workflow builds native desktop packages on macOS, Windows, and Linux. Package generation uses Python 3.11+: `uv run python scripts/package.py --platform macos --arch aarch64 --binary target/release/sidekick`. Universal macOS builds additionally take `--arch universal --second-binary <intel-binary>`; Linux packaging needs dpkg-deb. Windows packaging copies the standalone executable and includes the license as a separate release asset. Outputs, integration ZIP, licenses, and checksums are in dist/.
+Run `cargo run -p sidekick` for the tray or `cargo run -p sidekick -- --help` for [command-line setup](#command-line-and-headless-setup). The release workflow builds native desktop packages on macOS, Windows, and Linux. Package generation uses Python 3.11+: `uv run python scripts/package.py --platform macos --arch aarch64 --binary target/release/sidekick`. Universal macOS builds additionally take `--arch universal --second-binary <intel-binary>`; Linux packaging needs dpkg-deb. Windows packaging copies the standalone executable and includes the license as a separate release asset. Outputs, integration ZIP, licenses, and checksums are in dist/.
 
 Local macOS apps are ad-hoc signed; public distribution requires Developer ID signing/notarization. The packager supports `--sign-identity` and `--notary-profile`. Windows executables are unsigned until signed with your certificate. Pushing a version tag such as `v0.2.4` publishes a GitHub release after all platform package builds succeed. The tag must match the workspace version in `Cargo.toml`. Release notes list commit messages since the nearest reachable version tag, with commit and comparison links; the first release includes the full history. Tags with a prerelease suffix are marked as prereleases. Desktop downloads, the Home Assistant integration ZIP, licenses, and checksums are attached. Manual workflow runs build artifacts without publishing a release. Native GUI/startup and real shutdown/audio acceptance still require each target OS.
 

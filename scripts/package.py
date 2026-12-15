@@ -104,7 +104,7 @@ def stage_linux(binary: Path, destination: Path) -> Path:
         (folder / target).chmod(0o755 if target.endswith(".sh") else 0o644)
     shutil.copy2(ROOT / "LICENSE", folder)
     (folder / "README.txt").write_text(
-        "Install: run ./install.sh, then launch Sidekick from the applications menu.\nChoose Start at login from its tray to enable startup. Quit before updating.\nUninstall: run ~/.local/share/host-agent/uninstall.sh (or the matching XDG_DATA_HOME path).\n"
+        "Install: run ./install.sh, then launch Sidekick from the applications menu.\nRun ./sidekick --help for CLI setup, or choose Start at login from the tray. Quit before updating.\nUninstall: run ~/.local/share/host-agent/uninstall.sh (or the matching XDG_DATA_HOME path).\n"
     )
     return folder
 
@@ -193,7 +193,7 @@ def stage_deb(binary: Path, destination: Path, version: str, arch: str) -> Path:
     )
     architecture = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
     (deb / "DEBIAN/control").write_text(
-        f"Package: host-agent\nVersion: {version}\nArchitecture: {architecture}\nMaintainer: Sidekick contributors\nSection: utils\nPriority: optional\nDepends: libc6 (>= 2.35), libgcc-s1\nRecommends: pulseaudio-utils | wireplumber, pulseaudio-utils | pipewire-bin, libvulkan1, mesa-vulkan-drivers | vulkan-icd, dbus-user-session, libx11-6, libxcb1, libxkbcommon0, libwayland-client0\nDescription: Local Home Assistant desktop agent\n Pushes host metrics and exposes locally permitted actions over WebSockets.\n Configure capabilities and login startup from the desktop tray.\n"
+        f"Package: host-agent\nVersion: {version}\nArchitecture: {architecture}\nMaintainer: Sidekick contributors\nSection: utils\nPriority: optional\nDepends: libc6 (>= 2.35), libgcc-s1\nRecommends: pulseaudio-utils | wireplumber, pulseaudio-utils | pipewire-bin, libvulkan1, mesa-vulkan-drivers | vulkan-icd, dbus-user-session, libx11-6, libxcb1, libxkbcommon0, libwayland-client0\nDescription: Local Home Assistant desktop agent\n Pushes host metrics and exposes locally permitted actions over WebSockets.\n Configure permissions and login startup from the tray or command line.\n"
     )
     return deb
 
