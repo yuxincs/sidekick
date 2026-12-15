@@ -46,10 +46,15 @@ fn invoke_with_input(dir: &Path, args: &[&str], input: Option<&[u8]>) -> io::Res
         child.stdin.take().unwrap().write_all(input).await?;
         child.wait_with_output().await
     };
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(async { tokio::time::timeout(Duration::from_secs(15), output).await? })
+        .build()?;
+    let result =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(15), output).await });
+    // Windows uses blocking reads for process pipes. Dropping the runtime on
+    // timeout would wait for EOF forever, before StopOnDrop can stop the daemon.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result?
 }
 
 fn run(dir: &Path, args: &[&str]) -> Value {
