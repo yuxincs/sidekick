@@ -15,6 +15,8 @@ impl MetricsProvider for Samples {
         Metrics {
             cpu_percent: Some(42.0),
             memory_percent: Some(61.0),
+            cpu_temperature_c: Some(53.5),
+            gpu_temperature_c: Some(64.0),
             ..Metrics::default()
         }
     }
@@ -27,6 +29,9 @@ impl PowerControl for Power {
     }
 }
 fn fixture() -> (tempfile::TempDir, Arc<Agent>, Arc<Power>) {
+    fixture_with(Box::new(Samples))
+}
+fn fixture_with(provider: Box<dyn MetricsProvider>) -> (tempfile::TempDir, Arc<Agent>, Arc<Power>) {
     let dir = tempfile::tempdir().unwrap();
     let power = Arc::new(Power(AtomicUsize::new(0)));
     let agent = Agent::new(
@@ -38,7 +43,7 @@ fn fixture() -> (tempfile::TempDir, Arc<Agent>, Arc<Power>) {
             os: "test".into(),
             version: "0.2.0".into(),
         },
-        Box::new(Samples),
+        provider,
         power.clone(),
         Arc::new(AudioStub::default()),
     );
@@ -60,6 +65,82 @@ fn disabled_metrics_are_filtered_even_for_a_misbehaving_provider() {
     agent.set_exposure(Exposure::default()).unwrap();
     assert!(agent.subscribe().borrow().metrics.cpu_percent.is_none());
 }
+#[test]
+fn temperatures_are_private_independent_and_cleared_on_revocation() {
+    let (dir, agent, _) = fixture();
+    let metrics = || serde_json::to_value(&agent.subscribe().borrow().metrics).unwrap();
+    agent.refresh();
+    assert_eq!(metrics(), serde_json::json!({}));
+    let both = Exposure {
+        cpu_temperature: true,
+        gpu_temperature: true,
+        ..Exposure::default()
+    };
+    agent.set_exposure(both).unwrap();
+    agent.refresh();
+    assert_eq!(
+        metrics(),
+        serde_json::json!({"cpu_temperature_c": 53.5, "gpu_temperature_c": 64.0})
+    );
+    let gpu = Exposure {
+        cpu_temperature: false,
+        ..both
+    };
+    agent.set_exposure(gpu).unwrap();
+    assert_eq!(metrics(), serde_json::json!({"gpu_temperature_c": 64.0}));
+    assert_eq!(
+        Config::load_or_create(&dir.path().join("config.json"))
+            .unwrap()
+            .exposure,
+        gpu
+    );
+    agent.refresh();
+    agent.set_exposure(both).unwrap();
+    assert_eq!(metrics(), serde_json::json!({"gpu_temperature_c": 64.0}));
+    agent.set_exposure(Exposure::default()).unwrap();
+    assert_eq!(metrics(), serde_json::json!({}));
+}
+
+#[test]
+fn late_readings_cannot_restore_a_revoked_temperature() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    struct SlowProvider(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl MetricsProvider for SlowProvider {
+        fn sample(&mut self, _: Exposure) -> Metrics {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+            Metrics {
+                cpu_temperature_c: Some(55.0),
+                ..Metrics::default()
+            }
+        }
+    }
+    let (start, started) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (_dir, agent, _) = fixture_with(Box::new(SlowProvider(start, wait)));
+    let enabled = Exposure {
+        cpu_temperature: true,
+        ..Exposure::default()
+    };
+    agent.set_exposure(enabled).unwrap();
+    let worker = agent.clone();
+    let read = std::thread::spawn(move || worker.refresh());
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    agent.set_exposure(Exposure::default()).unwrap();
+    agent.set_exposure(enabled).unwrap();
+    resume.send(()).unwrap();
+    read.join().unwrap();
+    assert!(
+        agent
+            .subscribe()
+            .borrow()
+            .metrics
+            .cpu_temperature_c
+            .is_none()
+    );
+}
+
 #[test]
 fn local_permission_checks_and_duplicate_ids_are_authoritative() {
     let (_dir, agent, power) = fixture();
@@ -142,6 +223,7 @@ fn old_config_migrates_without_losing_device_or_permissions() {
     let config = Config::load_or_create(&path).unwrap();
     assert_eq!(config.device_id, id);
     assert!(config.exposure.cpu);
+    assert!(!config.exposure.cpu_temperature && !config.exposure.gpu_temperature);
     assert!(config.enrollment.is_none());
     config.save(&path).unwrap();
     assert!(!std::fs::read_to_string(path).unwrap().contains("old-key"));

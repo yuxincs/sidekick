@@ -13,6 +13,8 @@ impl MetricsProvider for MetricsStub {
         Metrics {
             cpu_percent: Some(42.0),
             memory_percent: Some(61.0),
+            cpu_temperature_c: Some(53.5),
+            gpu_temperature_c: Some(64.0),
             ..Metrics::default()
         }
     }
@@ -35,6 +37,8 @@ async fn main() -> anyhow::Result<()> {
             exposure: Exposure {
                 cpu: true,
                 memory: true,
+                cpu_temperature: true,
+                gpu_temperature: true,
                 shutdown: true,
                 audio: true,
             },

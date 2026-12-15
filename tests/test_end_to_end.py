@@ -58,10 +58,14 @@ async def rust_agent(pairing_server, hass):
 async def test_rust_pairs_pushes_permissions_and_receives_actions(hass, rust_agent):
     process, entry, manager, states = rust_agent
     assert hass.states.get("sensor.test_desktop_cpu_usage").state == "42.0"
+    assert hass.states.get("sensor.test_desktop_cpu_temperature").state == "53.5"
+    assert hass.states.get("sensor.test_desktop_gpu_temperature").state == "64.0"
     await hass.services.async_call("button", "press", {"entity_id": "button.test_desktop_shutdown"}, blocking=True)
     process.stdin.write((json.dumps({"cpu": False, "memory": False, "shutdown": False}) + "\n").encode())
     await process.stdin.drain()
     await eventually(lambda: hass.states.get("sensor.test_desktop_cpu_usage").state == "unavailable")
+    assert hass.states.get("sensor.test_desktop_cpu_temperature").state == "unavailable"
+    assert hass.states.get("sensor.test_desktop_gpu_temperature").state == "unavailable"
     assert entry.runtime_data.data["metrics"] == {}
     await manager.sessions[entry.unique_id].ws.close(code=1001)
     await eventually(lambda: not entry.runtime_data.connected)

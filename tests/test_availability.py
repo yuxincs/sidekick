@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.sidekick import pairing
@@ -14,12 +15,14 @@ from .test_integration import begin, claim, approve, session
 
 CPU = "sensor.test_desktop_cpu_usage"
 RAM = "sensor.test_desktop_ram_usage"
+CPU_TEMP = "sensor.test_desktop_cpu_temperature"
+GPU_TEMP = "sensor.test_desktop_gpu_temperature"
 SHUTDOWN = "button.test_desktop_shutdown"
 CONNECTION = "binary_sensor.test_desktop_connection"
 
 
 def unavailable(hass):
-    return all(hass.states.get(entity).state == "unavailable" for entity in (CPU, RAM, SHUTDOWN))
+    return all(hass.states.get(entity).state == "unavailable" for entity in (CPU, RAM, CPU_TEMP, GPU_TEMP, SHUTDOWN))
 
 
 def assert_no_connection_errors(caplog):
@@ -68,12 +71,14 @@ async def test_disconnects_are_quiet_and_recovery_waits_for_fresh_data(hass, pai
         assert not entry.runtime_data.connected
         assert unavailable(hass)
         assert entry.runtime_data.data["metrics"] == {}
-        data = make_snapshot(shutdown=True)
-        data["data"]["metrics"]["cpu_percent"] = value
+        data = make_snapshot(shutdown=True, cpu_temperature=True, gpu_temperature=True)
+        data["data"]["metrics"].update(cpu_percent=value, cpu_temperature_c=value, gpu_temperature_c=65.5)
         await ws.send_json(data)
         await eventually(lambda: hass.states.get(CPU).state == str(value))
         assert hass.states.get(CONNECTION).state == "on"
         assert hass.states.get(RAM).state == "61.0"
+        assert hass.states.get(CPU_TEMP).state == str(value)
+        assert hass.states.get(GPU_TEMP).state == "65.5"
         assert hass.states.get(SHUTDOWN).state != "unavailable"
         await ws.close(code=1001)
         await eventually(lambda: unavailable(hass) and hass.states.get(CONNECTION).state == "off")
@@ -83,6 +88,46 @@ async def test_disconnects_are_quiet_and_recovery_waits_for_fresh_data(hass, pai
         await entry.runtime_data.async_refresh()
         assert unavailable(hass) and not entry.runtime_data.connected
     assert_no_connection_errors(caplog)
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_temperatures_track_individual_permissions_and_sensor_loss(hass, pairing_server, http_client):
+    _, server = pairing_server
+    flow, code = await begin(hass)
+    pending, _ = await claim(http_client, server, code)
+    entry, token = await approve(hass, flow, pending)
+    ws = await session(http_client, server, token)
+
+    await ws.send_json(make_snapshot())
+    await eventually(lambda: hass.states.get(CONNECTION).state == "on")
+    assert hass.states.get(CPU_TEMP).state == hass.states.get(GPU_TEMP).state == "unavailable"
+
+    data = make_snapshot(cpu=False, cpu_temperature=True, gpu_temperature=True)
+    data["data"]["metrics"].update(cpu_temperature_c=52.5, gpu_temperature_c=60.5)
+    await ws.send_json(data)
+    await eventually(lambda: hass.states.get(CPU_TEMP).state == "52.5")
+    assert hass.states.get(CPU).state == "unavailable"
+    assert hass.states.get(GPU_TEMP).state == "60.5"
+    registry = er.async_get(hass)
+    for entity, metric in ((CPU_TEMP, "cpu_temperature_c"), (GPU_TEMP, "gpu_temperature_c")):
+        assert registry.async_get(entity).unique_id == f"{DEVICE_ID}_{metric}"
+        attrs = hass.states.get(entity).attributes
+        assert attrs["device_class"] == "temperature"
+        assert attrs["state_class"] == "measurement"
+        assert attrs["unit_of_measurement"] == "°C"
+
+    del data["data"]["metrics"]["gpu_temperature_c"]
+    await ws.send_json(data)
+    await eventually(lambda: hass.states.get(GPU_TEMP).state == "unavailable")
+    assert hass.states.get(CPU_TEMP).state == "52.5"
+    data["data"]["exposure"]["cpu_temperature"] = False
+    data["data"]["metrics"]["gpu_temperature_c"] = 62.5
+    await ws.send_json(data)
+    await eventually(lambda: hass.states.get(GPU_TEMP).state == "62.5")
+    assert hass.states.get(CPU_TEMP).state == "unavailable"
+    assert "cpu_temperature_c" not in entry.runtime_data.data["metrics"]
+    assert hass.states.get(CONNECTION).state == "on"
+    await ws.close()
     await hass.config_entries.async_unload(entry.entry_id)
 
 

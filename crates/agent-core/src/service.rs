@@ -29,13 +29,14 @@ pub trait AudioControl: Send + Sync {
 struct Inner {
     config: Config,
     metrics: Metrics,
-    provider: Box<dyn MetricsProvider>,
+    exposure_generation: u64,
     recent_actions: VecDeque<String>,
     audio_generation: u64,
 }
 
 pub struct Agent {
     inner: Mutex<Inner>,
+    provider: Mutex<Box<dyn MetricsProvider>>,
     identity: Identity,
     config_path: PathBuf,
     power: Arc<dyn PowerControl>,
@@ -66,10 +67,11 @@ impl Agent {
             inner: Mutex::new(Inner {
                 config,
                 metrics: Metrics::default(),
-                provider,
+                exposure_generation: 0,
                 recent_actions: VecDeque::new(),
                 audio_generation: 0,
             }),
+            provider: Mutex::new(provider),
             identity,
             config_path,
             power,
@@ -80,21 +82,11 @@ impl Agent {
     }
 
     fn publish(&self, inner: &Inner) {
-        let mut metrics = inner.metrics.clone();
-        if !inner.config.exposure.cpu {
-            metrics.cpu_percent = None;
-        }
-        if !inner.config.exposure.memory {
-            metrics.memory_percent = None;
-        }
-        if !inner.config.exposure.audio {
-            metrics.audio_muted = None;
-        }
         self.updates.send_replace(Snapshot {
             protocol: PROTOCOL_VERSION,
             device: self.identity.clone(),
             exposure: inner.config.exposure,
-            metrics,
+            metrics: inner.metrics.clone(),
         });
     }
 
@@ -125,16 +117,10 @@ impl Agent {
         next.exposure = exposure;
         next.save(&self.config_path)?;
         let audio_changed = inner.config.exposure.audio != exposure.audio;
-        let muted = if !audio_changed {
-            inner.metrics.audio_muted
-        } else {
-            None
-        };
         inner.config = next;
-        inner.metrics = Metrics {
-            audio_muted: muted,
-            ..Metrics::default()
-        };
+        inner.exposure_generation = inner.exposure_generation.wrapping_add(1);
+        // Remove revoked values from the cache without interrupting unrelated sensors.
+        inner.metrics.apply_exposure(exposure);
         if audio_changed {
             inner.audio_generation = inner.audio_generation.wrapping_add(1);
             self.audio_policy.send_replace(inner.audio_generation);
@@ -144,12 +130,21 @@ impl Agent {
     }
 
     pub fn refresh(&self) {
+        // Drivers may block. Serialize samples without holding up settings or audio.
+        let mut provider = self.provider.lock().unwrap();
+        let (exposure, generation) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.config.exposure, inner.exposure_generation)
+        };
+        let mut metrics = provider.sample(exposure);
         let mut inner = self.inner.lock().unwrap();
-        let exposure = inner.config.exposure;
-        let muted = inner.metrics.audio_muted;
-        inner.metrics = inner.provider.sample(exposure);
-        // Audio belongs to its event subscription, never the CPU/RAM sampling timer.
-        inner.metrics.audio_muted = if exposure.audio { muted } else { None };
+        // Discard in-flight readings even if a permission was revoked and re-enabled.
+        if inner.exposure_generation != generation {
+            return;
+        }
+        metrics.audio_muted = inner.metrics.audio_muted;
+        metrics.apply_exposure(exposure);
+        inner.metrics = metrics;
         self.publish(&inner);
     }
 

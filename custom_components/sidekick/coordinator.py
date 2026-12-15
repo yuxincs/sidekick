@@ -15,7 +15,14 @@ class AgentCoordinator(DataUpdateCoordinator[dict]):
         self.data = {
             "protocol": 1,
             "device": entry.data["device"],
-            "exposure": {"cpu": False, "memory": False, "shutdown": False, "audio": False},
+            "exposure": {
+                "cpu": False,
+                "memory": False,
+                "cpu_temperature": False,
+                "gpu_temperature": False,
+                "shutdown": False,
+                "audio": False,
+            },
             "metrics": {},
         }
 

@@ -8,6 +8,8 @@ use uuid::Uuid;
 pub struct Exposure {
     pub cpu: bool,
     pub memory: bool,
+    pub cpu_temperature: bool,
+    pub gpu_temperature: bool,
     pub shutdown: bool,
     pub audio: bool,
 }

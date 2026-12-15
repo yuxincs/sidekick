@@ -40,3 +40,29 @@ def test_audio_protocol_is_backward_compatible_and_permission_filtered():
     message["data"]["exposure"]["audio"] = "yes"
     with pytest.raises(AgentError):
         snapshot(message)
+
+
+@pytest.mark.parametrize("policy", ["cpu_temperature", "gpu_temperature"])
+def test_temperature_protocol_is_optional_and_independent_of_usage(policy):
+    key = f"{policy}_c"
+    message = make_snapshot(cpu=False, memory=False)
+    message["data"]["metrics"][key] = 53.5
+    assert snapshot(message)["exposure"][policy] is False
+    assert snapshot(message)["metrics"] == {}
+    message["data"]["exposure"][policy] = True
+    assert snapshot(message)["metrics"] == {key: 53.5}
+    message["data"]["metrics"][key] = 150
+    assert snapshot(message)["metrics"] == {key: 150}
+    message["data"]["metrics"][key] = None
+    assert snapshot(message)["metrics"] == {}
+    message["data"]["exposure"][policy] = 1
+    with pytest.raises(AgentError):
+        snapshot(message)
+
+
+@pytest.mark.parametrize("value", [True, "42.5", 0, -1, 150.1, float("nan"), float("inf"), 10**400])
+def test_invalid_temperature_readings_are_rejected(value):
+    message = make_snapshot(gpu_temperature=True)
+    message["data"]["metrics"]["gpu_temperature_c"] = value
+    with pytest.raises(AgentError):
+        snapshot(message)
