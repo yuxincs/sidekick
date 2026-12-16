@@ -26,6 +26,17 @@ HEARTBEAT_INTERVAL = 15
 RECEIVE_TIMEOUT = 45
 
 
+class _SidekickWebSocket(web.WebSocketResponse):
+    def __init__(self):
+        super().__init__(heartbeat=HEARTBEAT_INTERVAL, max_msg_size=MAX_MESSAGE)
+
+    def _reset_heartbeat(self) -> None:
+        # aiohttp 3.14.5 can queue a reset when the peer acknowledges our
+        # close frame, after close() has already cancelled the heartbeat.
+        if not self.closed:
+            super()._reset_heartbeat()
+
+
 def digest(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
@@ -253,7 +264,7 @@ class PairView(HomeAssistantView):
         manager = self.manager
         if manager.pending_sockets >= 16:
             raise web.HTTPTooManyRequests()
-        ws = web.WebSocketResponse(heartbeat=HEARTBEAT_INTERVAL, max_msg_size=MAX_MESSAGE)
+        ws = _SidekickWebSocket()
         pair = None
         manager.pending_sockets += 1
         try:
@@ -337,7 +348,7 @@ class SessionView(HomeAssistantView):
             raise web.HTTPServiceUnavailable()
         if device_id in manager.sessions:
             raise web.HTTPConflict()
-        ws = web.WebSocketResponse(heartbeat=HEARTBEAT_INTERVAL, max_msg_size=MAX_MESSAGE)
+        ws = _SidekickWebSocket()
         # Reserve before await to reject simultaneous valid connections.
         session = DeviceSession(ws, coordinator)
         manager.sessions[device_id] = session

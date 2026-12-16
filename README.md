@@ -188,16 +188,19 @@ Settings are stored in the OS per-user application config directory. For portabl
 
 ## Build, test, and package
 
+The integration tests use the [official Home Assistant pytest plugin](https://contributors.home-assistant.io/marketplace/guides/testing/) and require Python 3.14.2 or newer. The `uv sync` command below sets up Python 3.14 for development.
+
 ```sh
 cargo build --workspace --locked
 cargo build -p host-agent-core --example test_agent --locked
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all --check
-uv sync --locked --python 3.13
-uv run ruff check custom_components tests scripts
-uv run ruff format --check custom_components tests scripts
-uv run pytest -q
+uv sync --locked --python 3.14
+uv pip check
+uv run --locked ruff check custom_components tests scripts
+uv run --locked ruff format --check custom_components tests scripts
+uv run --locked pytest -q
 ```
 
 CLI tests exercise daemon startup and restart, concurrent commands, isolated profiles, login modes, pairing cancellation, consent prompts and TLS verification. On macOS and Linux, the tests pair with private temporary credential files, verify permissions, roll back failed re-pairing, and reconnect from a fresh headless process.
@@ -210,7 +213,7 @@ For an opt-in GPU smoke check, run `cargo test -p sidekick --test render -- --ig
 
 For a read-only native audio check, run `cargo run -p sidekick --example audio_watch -- 30` and change mute using your keyboard or system settings. It prints subscription updates and detaches after 30 seconds; it never changes audio itself.
 
-Run `cargo run -p sidekick -- --tray` for the tray or `cargo run -p sidekick -- --help` for [command-line setup](#command-line-and-headless-setup). The release workflow builds native desktop packages on macOS, Windows, and Linux. Package generation uses Python 3.11+: `uv run python scripts/package.py --platform macos --arch aarch64 --binary target/release/sidekick`. Universal macOS builds additionally take `--arch universal --second-binary <intel-binary>`; Linux packaging needs dpkg-deb. Windows packaging copies the standalone executable and includes the license as a separate release asset. Outputs, integration ZIP, licenses, and checksums are in dist/.
+Run `cargo run -p sidekick -- --tray` for the tray or `cargo run -p sidekick -- --help` for [command-line setup](#command-line-and-headless-setup). The release workflow builds native desktop packages on macOS, Windows, and Linux. Package generation works with Python 3.11 or later. To package a native Apple Silicon build, run `python3 scripts/package.py --platform macos --arch aarch64 --binary target/release/sidekick`. Universal macOS builds additionally take `--arch universal --second-binary <intel-binary>`; Linux packaging needs dpkg-deb. Windows packaging copies the standalone executable and includes the license as a separate release asset. Outputs, integration ZIP, licenses, and checksums are in dist/.
 
 Local macOS apps are ad-hoc signed; public distribution requires Developer ID signing/notarization. The packager supports `--sign-identity` and `--notary-profile`. Windows executables are unsigned until signed with your certificate. Pushing a version tag such as `v0.2.5` publishes a GitHub release after all platform package builds succeed. The tag must match the workspace version in `Cargo.toml`. Release notes list commit messages since the nearest reachable version tag, with commit and comparison links; the first release includes the full history. Tags with a prerelease suffix are marked as prereleases. Desktop downloads, the Home Assistant integration ZIP, licenses, and checksums are attached. Manual workflow runs build artifacts without publishing a release. Native GUI/startup and real shutdown/audio acceptance still require each target OS.
 

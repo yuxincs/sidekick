@@ -107,6 +107,7 @@ async def test_real_wss_pairing_and_metrics_with_a_trusted_certificate(hass, rus
 
 
 @pytest.mark.parametrize("pairing_server", ["tls"], indirect=True)
+@pytest.mark.usefixtures("expect_unknown_ca")
 async def test_rust_rejects_an_untrusted_tls_certificate(hass, pairing_server):
     manager, server = pairing_server
     flow, code = await begin(hass)

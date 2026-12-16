@@ -285,7 +285,7 @@ async def test_repair_is_bound_to_the_existing_device_and_replaces_credentials(h
 
 
 async def test_options_revoke_and_legacy_identity_migration(hass, pairing_server, http_client):
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
     from custom_components.sidekick import async_migrate_entry
 
     manager, server = pairing_server

@@ -2,11 +2,11 @@
 name = "host-agent-integration-tests"
 version = "0.2.0"
 license = "Apache-2.0"
-requires-python = ">=3.13"
+requires-python = ">=3.14.2"
 dependencies = []
 
 [dependency-groups]
-dev = ["pytest-homeassistant-custom-component", "pytest-aiohttp", "ruff"]
+dev = ["pytest-homeassistant>=2026.12.2", "pytest-aiohttp", "ruff"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -14,6 +14,8 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]
+# Keep the integration compatible with Python 3.13 on Home Assistant 2026.2.
+target-version = "py313"
 line-length = 120
 
 [tool.ruff.lint]

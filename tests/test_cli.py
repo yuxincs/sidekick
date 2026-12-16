@@ -144,6 +144,7 @@ async def cli(tmp_path, pairing_server):
         pytest.fail("A pairing secret appeared in CLI output or config.json")
 
 
+@pytest.mark.usefixtures("expect_unknown_ca")
 async def test_cli_rejects_untrusted_certificate(hass, pairing_server, cli):
     manager, _ = pairing_server
     flow_id, client = await cli.pair(hass, trusted=False)

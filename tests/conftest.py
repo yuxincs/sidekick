@@ -1,4 +1,6 @@
 import asyncio
+import ssl
+
 import pytest
 
 DEVICE_ID = "01234567-89ab-4def-8123-456789abcdef"
@@ -16,15 +18,28 @@ def make_snapshot(**exposure):
     }
 
 
-@pytest.fixture(autouse=True)
-def custom_integrations(enable_custom_integrations):
-    yield
-
-
 async def eventually(predicate, timeout=5):
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+def expect_unknown_ca(hass):
+    """Handle the server-side TLS alert when the test client rejects our CA."""
+    previous = hass.loop.get_exception_handler()
+
+    def handle_alert(loop, context):
+        error = context.get("exception")
+        if isinstance(error, ssl.SSLError) and error.reason == "TLSV1_ALERT_UNKNOWN_CA":
+            return
+        previous(loop, context)
+
+    hass.loop.set_exception_handler(handle_alert)
+    try:
+        yield
+    finally:
+        hass.loop.set_exception_handler(previous)
 
 
 @pytest.fixture
@@ -43,7 +58,6 @@ async def pairing_server(hass, aiohttp_server, socket_enabled, request, tmp_path
     app.router.add_get("/api/sidekick/ws", SessionView(manager).get)
     tls = getattr(request, "param", None) == "tls"
     if tls:
-        import ssl
         import ipaddress
         from datetime import datetime, timedelta, timezone
         from cryptography import x509
