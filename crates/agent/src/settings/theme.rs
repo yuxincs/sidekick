@@ -76,7 +76,7 @@ pub(super) fn configure(ctx: &egui::Context) {
         style.visuals.panel_fill = p.background;
         style.visuals.extreme_bg_color = p.soft;
         style.visuals.faint_bg_color = p.soft;
-        style.visuals.code_bg_color = p.soft;
+        style.visuals.code.bg_color = p.soft;
         style.visuals.selection.bg_fill = p.accent.gamma_multiply(0.3);
         style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
         style.visuals.widgets.inactive.bg_fill = p.soft;

@@ -28,11 +28,11 @@ pub struct HostMetrics {
 }
 
 impl HostMetrics {
-    pub fn new() -> Self {
-        Self {
-            system: System::new(),
+    pub fn new() -> Result<Self, sysinfo::Error> {
+        Ok(Self {
+            system: System::new()?,
             cpu_primed: false,
-        }
+        })
     }
 }
 
@@ -64,7 +64,7 @@ mod tests {
     use super::*;
     #[test]
     fn disabled_collectors_return_no_data() {
-        let mut provider = HostMetrics::new();
+        let mut provider = HostMetrics::new().unwrap();
         let data = provider.sample(Exposure::default());
         assert!(data.cpu_percent.is_none());
         assert!(data.memory_bytes.is_none());
@@ -74,7 +74,7 @@ mod tests {
     }
     #[test]
     fn cpu_is_warmed_up_and_ram_is_reported_in_bytes() {
-        let mut provider = HostMetrics::new();
+        let mut provider = HostMetrics::new().unwrap();
         let enabled = Exposure {
             cpu: true,
             memory: true,

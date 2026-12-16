@@ -130,10 +130,10 @@ pub fn run(
             theme::configure(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let (tx, menu) = mpsc::channel();
-            MenuEvent::set_event_handler(Some(move |event| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |event| {
                 let _ = tx.send(event);
                 ctx.request_repaint();
-            }));
+            })));
             let (updates_tx, updates) = mpsc::channel();
             let enrolled_url = agent.enrollment().map(|e| e.url);
             let form = PairForm {

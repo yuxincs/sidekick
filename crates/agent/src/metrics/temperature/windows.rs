@@ -223,8 +223,8 @@ mod native {
             row.Get(w!("Value"), 0, &mut value, None, None)?;
         }
         Ok((
-            BSTR::try_from(&parent)?.to_string(),
-            BSTR::try_from(&name)?.to_string(),
+            BSTR::try_from(&parent)?.display().to_string(),
+            BSTR::try_from(&name)?.display().to_string(),
             f64::try_from(&value)? as f32,
         ))
     }

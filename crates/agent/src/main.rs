@@ -173,7 +173,7 @@ fn open_profile(profile: &Profile, mode: Option<RunMode>) -> Result<Control> {
     let config = Config::load_or_create(&path)?;
     let identity = Identity {
         id: config.device_id.to_string(),
-        name: sysinfo::System::host_name().unwrap_or_else(|| "Host".into()),
+        name: sysinfo::System::host_name().unwrap_or_else(|_| "Host".into()),
         os: std::env::consts::OS.into(),
         version: env!("CARGO_PKG_VERSION").into(),
     };
@@ -181,7 +181,7 @@ fn open_profile(profile: &Profile, mode: Option<RunMode>) -> Result<Control> {
         config,
         path,
         identity,
-        Box::new(metrics::HostMetrics::new()),
+        Box::new(metrics::HostMetrics::new().context("Could not initialize host metrics")?),
         Arc::new(power::HostPower),
         Arc::new(audio::HostAudio),
     );
