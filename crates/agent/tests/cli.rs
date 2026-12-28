@@ -89,9 +89,12 @@ fn help_errors_and_invalid_inputs_leave_the_profile_untouched() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("new profile");
     let _cleanup = StopOnDrop(&dir);
+    let help = success(invoke(&dir, &["--help"]).unwrap());
+    assert!(help.contains("--start-on-boot"));
+    let startup_help = success(invoke(&dir, &["startup", "--help"]).unwrap());
+    assert!(startup_help.contains("boot") && startup_help.contains("before login"));
     for args in [
-        &["--help"][..],
-        &["--version"],
+        &["--version"][..],
         &["config", "set", "--help"],
         &["pair", "--help"],
     ] {
@@ -106,7 +109,10 @@ fn help_errors_and_invalid_inputs_leave_the_profile_untouched() {
         &["config", "set", "--cpu", "off", "--cpu", "on"],
         &["pair", "http://localhost", "--code-stdin"],
         &["pair", "https://ha.local/?token=sensitive", "--code-stdin"],
-        &["startup", "boot"],
+        &["startup", "invalid"],
+        &["--start-on-boot", "status"],
+        &["--start-on-boot", "--tray"],
+        &["--start-on-boot", "--foreground"],
         &["--headless", "status"],
         &["--foreground", "status"],
         &["--foreground", "--json"],
@@ -280,12 +286,8 @@ impl Drop for Foreground {
     }
 }
 
-#[test]
-fn foreground_agent_stays_attached_and_persists_changes_across_exit() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("long profile ".repeat(9) + "foreground");
-    let _cleanup = StopOnDrop(&dir);
-    let mut agent = Foreground(cli(&dir).arg("--foreground").spawn().unwrap());
+fn attached_agent(dir: &Path, args: &[&str]) -> Foreground {
+    let mut agent = Foreground(cli(dir).args(args).spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     while !dir.join("control.json").exists() {
         assert!(
@@ -295,12 +297,37 @@ fn foreground_agent_stays_attached_and_persists_changes_across_exit() {
         assert!(Instant::now() < deadline, "foreground startup timed out");
         thread::sleep(Duration::from_millis(20));
     }
+    agent
+}
+
+#[test]
+fn boot_job_stays_headless_and_accepts_cli_control_without_a_second_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("boot profile with spaces");
+    let _cleanup = StopOnDrop(&dir);
+    let args = ["--autostart", "--headless"];
+    let agent = attached_agent(&dir, &args);
+    let pid = u64::from(agent.0.id());
+    assert_eq!(headless_pid(&run(&dir, &["status"])), pid);
+    success(invoke(&dir, &args).unwrap());
+    assert_eq!(headless_pid(&run(&dir, &["start"])), pid);
+    assert_stopped(&run(&dir, &["stop"]));
+    assert!(!dir.join("control.json").exists());
+}
+
+#[test]
+fn foreground_agent_stays_attached_and_persists_changes_across_exit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("long profile ".repeat(9) + "foreground");
+    let _cleanup = StopOnDrop(&dir);
+    let mut agent = attached_agent(&dir, &["--foreground"]);
     let status = run(&dir, &["status"]);
     assert_eq!(headless_pid(&status), u64::from(agent.0.id()));
     assert_eq!(status["connection"], "unpaired");
     let duplicate = invoke(&dir, &["--foreground"]).unwrap();
     assert!(!duplicate.status.success());
     assert!(!duplicate.stderr.is_empty());
+    assert!(agent.0.try_wait().unwrap().is_none());
 
     thread::scope(|s| {
         s.spawn(|| run(&dir, &["config", "set", "--ram", "on"]));

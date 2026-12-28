@@ -120,7 +120,7 @@ pub fn run(
     agent: Arc<Agent>,
     connector: Arc<Connector>,
     runtime: Handle,
-    config_dir: Option<std::path::PathBuf>,
+    profile: crate::daemon::Profile,
 ) -> Result<()> {
     let options = native_options(agent.enrollment().is_some());
     eframe::run_native(
@@ -141,7 +141,7 @@ pub fn run(
                 code: String::new(),
             };
             // Creation runs on the event loop's main thread, after its native window exists.
-            let tray = Tray::new(agent.clone(), config_dir.as_deref())?;
+            let tray = Tray::new(agent.clone(), profile)?;
             let mut snapshots = agent.subscribe();
             let repaint_ctx = cc.egui_ctx.clone();
             let repaint = runtime.spawn(async move {

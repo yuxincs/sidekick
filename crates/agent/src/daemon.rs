@@ -54,6 +54,7 @@ fn prepare_windows_daemon(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Profile {
     pub dir: PathBuf,
     pub config_override: Option<PathBuf>,

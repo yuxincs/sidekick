@@ -54,8 +54,15 @@ impl Listener {
     }
 }
 
-#[expect(unsafe_code, reason = "Read the agent's Windows account SID")]
 fn owner_acl() -> io::Result<CString> {
+    let user = current_user_sid()?;
+    // Set the owner explicitly (the token's default can be a group).
+    // The protected DACL grants only this account read/write access.
+    Ok(CString::new(format!("O:{user}D:P(A;;GRGW;;;{user})"))?)
+}
+
+#[expect(unsafe_code, reason = "Read the agent's Windows account SID")]
+pub(crate) fn current_user_sid() -> io::Result<String> {
     #[repr(C)]
     struct UserBuffer {
         user: TOKEN_USER,
@@ -91,9 +98,7 @@ fn owner_acl() -> io::Result<CString> {
         LocalFree(sid.cast());
         user
     };
-    // Set the owner explicitly (the token's default can be a group).
-    // The protected DACL grants only this account read/write access.
-    Ok(CString::new(format!("O:{user}D:P(A;;GRGW;;;{user})"))?)
+    Ok(user)
 }
 
 #[expect(

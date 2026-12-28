@@ -1,4 +1,6 @@
-//! Per-user login registration. Never registers automatically or elevates privileges.
+//! Per-user desktop login registration. Boot registration is CLI-only.
+pub mod boot;
+
 use anyhow::{Context, Result, ensure};
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
@@ -14,6 +16,7 @@ pub enum StartupMode {
     Off,
     Tray,
     Headless,
+    Boot,
 }
 
 pub trait StartupControl {
@@ -55,16 +58,21 @@ fn startup_path(path: &Path) -> Result<&str> {
     Ok(value)
 }
 
+fn executable() -> Result<String> {
+    let path = std::env::current_exe()?.canonicalize()?;
+    let executable = startup_path(&path)?;
+    #[cfg(target_os = "macos")]
+    ensure!(
+        !executable.contains("/AppTranslocation/") && !executable.starts_with("/Volumes/"),
+        "Move Sidekick to Applications before enabling automatic startup"
+    );
+    Ok(executable.to_owned())
+}
+
 impl NativeStartup {
     pub fn new(config_dir: Option<&Path>) -> Result<Self> {
-        let executable = std::env::current_exe()?.canonicalize()?;
-        let executable = startup_path(&executable)?;
+        let executable = executable()?;
         let config_dir = config_dir.map(startup_path).transpose()?;
-        #[cfg(target_os = "macos")]
-        ensure!(
-            !executable.contains("/AppTranslocation/") && !executable.starts_with("/Volumes/"),
-            "Move Sidekick to Applications before enabling Start at login"
-        );
         #[cfg(not(target_os = "windows"))]
         let dirs = directories::BaseDirs::new().context("No user directory")?;
         #[cfg(target_os = "macos")]
@@ -84,8 +92,8 @@ impl NativeStartup {
                 .config_dir()
                 .join("autostart")
                 .join(format!("{ID}.desktop")),
-            tray: registration(executable, config_dir, false),
-            headless: registration(executable, config_dir, true),
+            tray: registration(&executable, config_dir, false),
+            headless: registration(&executable, config_dir, true),
         })
     }
 }
@@ -103,6 +111,7 @@ impl StartupControl for NativeStartup {
 
     fn set_mode(&self, mode: StartupMode) -> Result<()> {
         match mode {
+            StartupMode::Boot => anyhow::bail!("Use sidekick startup boot from the command line"),
             StartupMode::Tray => self.write(&self.tray),
             StartupMode::Headless => self.write(&self.headless),
             // One registration per user. Leave another profile's entry alone.
@@ -170,7 +179,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn login_arguments(
+fn startup_arguments(
     path: &str,
     config_dir: Option<&str>,
     headless: bool,
@@ -189,12 +198,16 @@ fn login_arguments(
 
 #[cfg(any(test, target_os = "windows"))]
 fn windows_command(path: &str, config_dir: Option<&str>, headless: bool) -> String {
-    login_arguments(path, config_dir, headless, |path| {
+    windows_arguments(path, config_dir, headless).join(" ")
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn windows_arguments(path: &str, config_dir: Option<&str>, headless: bool) -> Vec<String> {
+    startup_arguments(path, config_dir, headless, |path| {
         // Double trailing backslashes before the closing quote (e.g. a drive root).
         let trailing = &path[path.trim_end_matches('\\').len()..];
         format!("\"{path}{trailing}\"")
     })
-    .join(" ")
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -206,24 +219,44 @@ fn validate_windows_command(command: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
+fn xml_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 #[cfg(any(test, target_os = "macos"))]
 fn launch_agent(path: &str, config_dir: Option<&str>, headless: bool) -> String {
-    let arguments = login_arguments(path, config_dir, headless, |path| {
-        path.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;")
-    })
-    .join("</string><string>");
+    launch_plist(
+        ID,
+        path,
+        config_dir,
+        headless,
+        "<key>LimitLoadToSessionType</key><string>Aqua</string>",
+    )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn launch_plist(
+    label: &str,
+    path: &str,
+    config_dir: Option<&str>,
+    headless: bool,
+    settings: &str,
+) -> String {
+    let arguments =
+        startup_arguments(path, config_dir, headless, xml_text).join("</string><string>");
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>Label</key><string>{ID}</string>
+<key>Label</key><string>{label}</string>
 <key>ProgramArguments</key><array><string>{arguments}</string></array>
 <key>RunAtLoad</key><true/>
-<key>LimitLoadToSessionType</key><string>Aqua</string>
+{settings}
 </dict></plist>
 "#
     )
@@ -232,7 +265,7 @@ fn launch_agent(path: &str, config_dir: Option<&str>, headless: bool) -> String 
 #[cfg(any(test, target_os = "linux"))]
 fn desktop_entry(path: &str, config_dir: Option<&str>, headless: bool) -> String {
     // Exec quoting is parsed after .desktop string unescaping (two escaping levels).
-    let command = login_arguments(path, config_dir, headless, |path| {
+    let command = startup_arguments(path, config_dir, headless, |path| {
         let quoted = path
             .replace('\\', "\\\\")
             .replace('"', "\\\"")

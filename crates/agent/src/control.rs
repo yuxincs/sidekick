@@ -6,10 +6,13 @@ mod platform;
 #[cfg(windows)]
 #[path = "control/windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub(crate) use platform::current_user_sid;
 
 use crate::{
     cli::RunMode,
-    startup::{NativeStartup, StartupControl, StartupMode},
+    daemon::Profile,
+    startup::{NativeStartup, StartupControl, StartupMode, boot},
 };
 use anyhow::{Context, Result, bail, ensure};
 use host_agent_core::{
@@ -68,7 +71,7 @@ pub struct Status {
 pub struct Control {
     pub agent: Arc<Agent>,
     pub connector: Arc<Connector>,
-    pub config_override: Option<PathBuf>,
+    pub profile: Profile,
     pub mode: Option<RunMode>,
     pub shutdown: tokio::sync::Notify,
 }
@@ -79,7 +82,7 @@ impl Control {
         request: Request,
         observer: impl PairingObserver,
     ) -> Result<Status> {
-        let startup = || NativeStartup::new(self.config_override.as_deref());
+        let startup = || NativeStartup::new(self.profile.config_override.as_deref());
         match request {
             Request::Status => {}
             Request::Stop => {
@@ -104,8 +107,13 @@ impl Control {
             }
             Request::Disconnect => self.connector.disconnect().await?,
             Request::Startup(mode) => {
+                // Older CLI clients can change login settings over IPC. Never
+                // elevate or enable a second startup job on their behalf.
                 let startup = startup()?;
                 if let Some(mode) = mode {
+                    if matches!(mode, StartupMode::Tray | StartupMode::Headless) {
+                        boot::ensure_login_allowed(&self.profile.dir)?;
+                    }
                     startup.set_mode(mode)?;
                 }
                 return Ok(self.status(Some(startup.mode()?)));

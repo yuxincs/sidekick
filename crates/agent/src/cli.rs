@@ -25,6 +25,9 @@ pub struct Cli {
     /// Start the background daemon (same as start)
     #[arg(long, conflicts_with_all = ["tray", "daemon_child"])]
     pub headless: bool,
+    /// Register headless startup before login at the next boot (same as startup boot)
+    #[arg(long)]
+    pub start_on_boot: bool,
     /// Run without the tray and keep the process attached to this terminal
     #[arg(long, conflicts_with_all = ["tray", "autostart", "daemon_child"])]
     pub foreground: bool,
@@ -53,7 +56,7 @@ pub enum Command {
     Stop,
     /// Stop the headless agent and start a new daemon with this executable
     Restart,
-    /// Show connection, permissions, readings and login settings
+    /// Show connection, permissions, readings and startup settings
     Status,
     /// Read or update sensor and control permissions
     Config {
@@ -74,10 +77,10 @@ pub enum Command {
     /// Remove the local pairing and stored device credential
     #[command(visible_alias = "unpair")]
     Disconnect,
-    /// Show or change how Sidekick starts at user login
+    /// Show or change how Sidekick starts at boot or desktop login
     Startup {
         #[arg(value_enum, default_value = "status")]
-        mode: Login,
+        mode: Startup,
     },
 }
 
@@ -103,11 +106,17 @@ pub enum ConfigCommand {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-pub enum Login {
+pub enum Startup {
+    /// Show the current startup mode
     Status,
+    /// Open the tray at desktop login
     #[value(alias = "on")]
     Tray,
+    /// Start without a tray at desktop login
     Headless,
+    /// Start without a tray at system boot, before login (requires administrator approval)
+    Boot,
+    /// Disable automatic startup for this profile without stopping the running agent
     Off,
 }
 
@@ -181,12 +190,22 @@ pub enum Action {
     Run(RunMode),
     Manage(Operation),
     Request(Request),
+    Startup(Option<StartupMode>),
 }
 
 impl Cli {
     pub fn action(&mut self, terminal: bool) -> Result<Action> {
+        if self.start_on_boot {
+            ensure!(
+                self.command.is_none(),
+                "Use --start-on-boot without a command"
+            );
+            self.command = Some(Command::Startup {
+                mode: Startup::Boot,
+            });
+        }
         let Some(command) = self.command.take() else {
-            // An OS login manager supervises its own process. Do not detach
+            // The OS supervises its own process. Do not detach
             // from that manager or recursively spawn from a daemon child.
             let action = if self.daemon_child {
                 Action::Run(RunMode::Daemon)
@@ -246,12 +265,15 @@ impl Cli {
                 }
             }
             Command::Disconnect => Request::Disconnect,
-            Command::Startup { mode } => Request::Startup(match mode {
-                Login::Status => None,
-                Login::Tray => Some(StartupMode::Tray),
-                Login::Headless => Some(StartupMode::Headless),
-                Login::Off => Some(StartupMode::Off),
-            }),
+            Command::Startup { mode } => {
+                return Ok(Action::Startup(match mode {
+                    Startup::Status => None,
+                    Startup::Tray => Some(StartupMode::Tray),
+                    Startup::Headless => Some(StartupMode::Headless),
+                    Startup::Boot => Some(StartupMode::Boot),
+                    Startup::Off => Some(StartupMode::Off),
+                }));
+            }
         }))
     }
 }
@@ -294,11 +316,12 @@ pub async fn pairing_event(event: PairingEvent) -> bool {
     }
 }
 
-fn login_mode(mode: Option<StartupMode>) -> &'static str {
+fn startup_mode(mode: Option<StartupMode>) -> &'static str {
     match mode {
         Some(StartupMode::Off) => "off",
-        Some(StartupMode::Tray) => "tray",
-        Some(StartupMode::Headless) => "headless",
+        Some(StartupMode::Tray) => "tray (at login)",
+        Some(StartupMode::Headless) => "headless (at login)",
+        Some(StartupMode::Boot) => "boot (headless, before login)",
         None => "unavailable",
     }
 }
@@ -334,7 +357,7 @@ pub fn print_status(s: &Status, json: bool) -> Result<()> {
     if let Some(store) = &s.credential_store {
         println!("Credential store {store}");
     }
-    println!("Start at login   {}", login_mode(s.startup));
+    println!("Startup          {}", startup_mode(s.startup));
     println!("Sample interval  {} s", s.sample_interval_seconds);
     let e = s.exposure;
     let m = &s.metrics;
@@ -372,6 +395,38 @@ fn on_off(enabled: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_registration_runs_in_the_invoking_cli() {
+        for args in [vec!["--start-on-boot"], vec!["startup", "boot"]] {
+            let mut cli = Cli::parse_from(
+                ["sidekick", "--config-dir", "some profile", "--json"]
+                    .into_iter()
+                    .chain(args),
+            );
+            assert!(matches!(
+                cli.action(true).unwrap(),
+                Action::Startup(Some(StartupMode::Boot))
+            ));
+            assert_eq!(cli.config_dir, Some(PathBuf::from("some profile")));
+            assert!(cli.json);
+        }
+        for flag in [
+            "--daemon-child",
+            "--autostart",
+            "--headless",
+            "--foreground",
+            "--tray",
+        ] {
+            let mut cli = Cli::parse_from(["sidekick", "--start-on-boot", flag]);
+            assert!(cli.action(false).is_err());
+        }
+        let mut cli = Cli::parse_from(["sidekick", "startup", "off"]);
+        assert!(matches!(
+            cli.action(false).unwrap(),
+            Action::Startup(Some(StartupMode::Off))
+        ));
+    }
 
     #[test]
     fn launch_defaults_follow_the_invoking_interface() {

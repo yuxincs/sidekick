@@ -17,6 +17,9 @@ use cli::{Action, Cli, RunMode};
 use control::Control;
 use daemon::Profile;
 use host_agent_core::{config::Config, protocol::Identity, service::Agent};
+#[cfg(unix)]
+use startup::StartupMode;
+use startup::boot;
 use std::{io::IsTerminal, sync::Arc, time::Duration};
 
 fn main() {
@@ -87,6 +90,10 @@ fn run(mut args: Cli, terminal: bool) -> Result<()> {
     // Validate input and prompt for any pairing code before locking the profile.
     let action = args.action(terminal)?;
     #[cfg(unix)]
+    if matches!(action, Action::Startup(Some(StartupMode::Boot))) {
+        boot::check_account()?;
+    }
+    #[cfg(unix)]
     if matches!(action, Action::Run(RunMode::Daemon)) {
         rustix::process::setsid().context("Could not detach Sidekick from the terminal")?;
     }
@@ -96,11 +103,32 @@ fn run(mut args: Cli, terminal: bool) -> Result<()> {
             .enable_all()
             .build()
     };
-    let status = match action {
+    let mut status = match action {
         Action::Run(mode) => return run_agent(&profile, mode, args.autostart),
         Action::Manage(operation) => runtime()?.block_on(profile.manage(operation))?,
         Action::Request(request) => runtime()?.block_on(profile.request(request))?,
+        Action::Startup(mode) => {
+            // Only the invoking CLI may request administrator approval. A tray or
+            // daemon serving local control requests never changes system services.
+            let mut status = runtime()?.block_on(profile.request(control::Request::Status))?;
+            #[cfg(target_os = "macos")]
+            if mode == Some(StartupMode::Boot)
+                && status.credential_store.as_deref() == Some("keychain")
+            {
+                eprintln!(
+                    "Sidekick: The login Keychain may be locked before login. For unattended connections, re-pair with --credential-store file. Storage has not been changed."
+                );
+            }
+            status.startup = Some(boot::configure(&profile, mode)?);
+            return cli::print_status(&status, args.json);
+        }
     };
+    // A boot job passes the full profile path even for the default profile.
+    // Check both registrations from the caller's environment, which may
+    // differ from the environment of the process serving the request.
+    if let Ok(mode) = boot::configure(&profile, None) {
+        status.startup = Some(mode);
+    }
     cli::print_status(&status, args.json)
 }
 
@@ -133,7 +161,7 @@ fn run_agent(profile: &Profile, mode: RunMode, autostart: bool) -> Result<()> {
             control.agent.clone(),
             control.connector.clone(),
             runtime.handle().clone(),
-            control.config_override.clone(),
+            profile.clone(),
         )
     } else {
         runtime.block_on(async {
@@ -190,7 +218,7 @@ fn open_profile(profile: &Profile, mode: Option<RunMode>) -> Result<Control> {
     Ok(Control {
         agent,
         connector,
-        config_override: profile.config_override.clone(),
+        profile: profile.clone(),
         mode,
         shutdown: tokio::sync::Notify::new(),
     })

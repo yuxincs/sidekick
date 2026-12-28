@@ -69,16 +69,28 @@ In a terminal or SSH session, running `sidekick` starts a background daemon and 
 | `sidekick start` or `sidekick --headless` | Start the daemon or show the running headless agent’s status. |
 | `sidekick status` or `sidekick config show` | Show the process ID, pairing, credential store, connection, settings and live readings. |
 | `sidekick restart` | Stop the headless agent, wait for it to release the profile, then start a daemon using this executable. If stopped, just start it. |
-| `sidekick stop` | Stop the headless agent for this profile. Keep the pairing, settings and login preference. |
+| `sidekick stop` | Stop the headless agent for this profile. Keep the pairing, settings and startup preference. |
 | `sidekick --foreground` | Run without a tray and stay attached for a service manager or debugging. Ctrl+C stops it. |
 | `sidekick --tray` | Open the desktop app from a terminal. Stop the daemon first if it owns this profile. |
-| `sidekick startup` | Show the current user’s login mode for this profile. |
-| `sidekick startup headless` | Start without a tray at the next desktop login. Use `startup tray` for the tray or `startup off` to disable it. |
+| `sidekick startup` | Show this profile’s startup mode. The JSON field `startup` is `off`, `tray`, `headless` or `boot` when available. |
+| `sidekick --start-on-boot` or `sidekick startup boot` | Start headlessly at each system boot, before desktop login. Requires administrator approval. |
+| `sidekick startup headless` or `sidekick startup tray` | Start at desktop login, either without a tray or with one. |
+| `sidekick startup off` | Disable automatic startup for this profile. A running agent stays up. |
 | `sidekick disconnect` | Clear local pairing and delete the saved credential. [Revoke the pairing](#revoke-disconnect-or-pair-again) in Home Assistant if it is no longer needed. |
 
 Add `--json` to lifecycle and configuration commands for machine-readable status. The tray and headless modes apply CLI changes immediately over a local Unix socket or Windows named pipe restricted to the same OS account. No inbound network port is opened. When Sidekick is stopped, configuration commands save settings and exit. To switch from tray to daemon, choose **Quit** in the tray first. Finish or cancel any pairing in progress before stopping or restarting.
 
-Use `--config-dir PATH` on every invocation to isolate a profile, including startup registration. For example, `sidekick --config-dir ~/sidekick-server startup headless` records that directory for future logins. Only one profile can start automatically per user. Login registration requires a desktop login session. On a server managed by a service supervisor, use `sidekick --foreground`. OS credential stores and audio devices must be accessible to that account.
+Use `--config-dir PATH` on every invocation to isolate a profile, including startup registration. For example, `sidekick --config-dir ~/sidekick-server --start-on-boot` records that directory for future boots. If you already manage Sidekick with a service supervisor, use `sidekick --foreground`.
+
+### Start before login
+
+Run `sidekick --start-on-boot` once from the executable’s permanent location. Sidekick registers a headless job under your OS account starting with the next boot. Use `sidekick start` to run it now. Changing startup modes leaves the current process alone and replaces the previous mode for that profile. Each account has one boot job and one desktop login entry. Run `sidekick startup off` with the original executable and profile before moving either.
+
+- **macOS** uses a [LaunchDaemon](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html). Run Sidekick as your regular user. It requests `sudo` for registration. The [login Keychain](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains) may be inaccessible to the daemon. For unattended connections, [pair with file storage](#pairing-a-mac-over-ssh) if you accept an unencrypted credential file. Sidekick never switches storage automatically.
+- **Linux** uses a [systemd system service](https://man7.org/linux/man-pages/man5/systemd.service.5.html). Run Sidekick as your regular user. It requests `sudo` to install and enable the unit or to remove it.
+- **Windows** uses a [Task Scheduler boot trigger](https://learn.microsoft.com/en-us/windows/win32/taskschd/boottrigger). Use an administrator terminal under the paired account. Windows prompts for that account’s password when creating the task. The task runs with standard user privileges.
+
+The executable and profile must be available at boot. Disk encryption may require unlocking the computer first. Audio and shutdown controls can depend on a desktop session or OS permissions.
 
 ### Pairing a Mac over SSH
 
@@ -134,7 +146,7 @@ Update both the desktop app and the integration, then restart Home Assistant to 
 - In HASS's integration options, **Revoke this computer's pairing** immediately disconnects it and invalidates its credential. Removing its config entry also rejects future connections.
 - Use HASS's **Reconfigure** action to generate a new pairing code for the same computer. The persistent device UUID must match, preserving existing entities.
 - Sidekick's **Disconnect** clears its saved local enrollment and credential. Revoke the old pairing in HASS if it is no longer needed.
-- Remove Sidekick: disable Start at login and quit first. Delete the Windows executable or macOS app, or run `~/.local/share/host-agent/uninstall.sh` for a per-user Linux install (adjust for XDG_DATA_HOME). User settings are retained.
+- To remove Sidekick, run `sidekick startup off` for any registered profile and quit the tray or run `sidekick stop`. Delete the Windows executable or macOS app, or run `~/.local/share/host-agent/uninstall.sh` for a per-user Linux install (adjust for XDG_DATA_HOME). User settings are retained.
 
 ## Authentication and credentials
 
@@ -144,7 +156,7 @@ HASS generates a random 256-bit device credential using Python secrets. Only its
 
 Production device connections always use WSS, system-trusted roots, and normal hostname verification. Revocation closes active sessions; invalid credentials stop retrying until re-pairing. Incoming snapshots and action results have size, schema, and device-identity checks. Shutdown and mute/unmute are allowlisted and checked locally on every invocation. Native WebSocket libraries and TLS implement the transport; no custom cryptography is used.
 
-Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio and temperature adapters, the macOS Keychain lock check, Windows Credential Manager, Windows named pipe security, and Windows process, console and error-dialog calls. Clippy requires each unsafe block to explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
+Rust denies `unsafe` code by default across workspace crates, tests, and examples. The shared core additionally forbids it, so it cannot opt out. Explicit lint exceptions are limited to native audio and temperature adapters, the macOS Keychain lock check, Windows Credential Manager, Task Scheduler, account identity, named pipe security, and Windows process, console and error-dialog calls. Clippy requires each unsafe block to explain its safety invariants with a `// SAFETY:` comment. Dependencies have their own safety policies.
 
 ## Architecture
 
@@ -165,6 +177,8 @@ crates/agent/
   settings.rs       native settings, pairing, permissions, startup
   tray.rs           native tray and startup controls
   startup.rs        per-user OS login registration
+  startup/boot.rs   CLI boot registration and switching between startup modes
+  startup/boot/     native system jobs for macOS, Linux and Windows
   metrics.rs        shared CPU/RAM and temperature sampling
   metrics/          temperature selection and native sensor adapters
   power.rs          OS-specific shutdown behind PowerControl
@@ -203,7 +217,7 @@ uv run --locked ruff format --check custom_components tests scripts
 uv run --locked pytest -q
 ```
 
-CLI tests exercise daemon startup and restart, concurrent commands, isolated profiles, login modes, pairing cancellation, consent prompts and TLS verification. On macOS and Linux, the tests pair with private temporary credential files, verify permissions, roll back failed re-pairing, and reconnect from a fresh headless process.
+CLI tests exercise daemon startup and restart, concurrent commands, isolated profiles, login modes, pairing cancellation, consent prompts and TLS verification. Boot tests inspect the generated system jobs and simulate mode changes and denied approval without registering a real job. On macOS and Linux, the tests pair with private temporary credential files, verify permissions, roll back failed re-pairing, and reconnect from a fresh headless process.
 
 The test agent is a loopback-only test harness with deterministic metrics and harmless fake power and audio backends. Tests cover the real Rust client and HASS pairing/config-flow/entity lifecycle, TLS trust and rejection, native pairing input validation, audio permissions and state, approval failures, expired/reused codes, wrong-device credentials, reconnects, revocation, and stale actions. Audio tests cover event delivery without metrics ticks, permission changes, stale in-flight reads, device rebinding, stream failure/recovery, and Linux event filtering. No test requests a real OS shutdown, changes host audio, or modifies the user's startup settings.
 

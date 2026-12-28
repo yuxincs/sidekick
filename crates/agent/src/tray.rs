@@ -1,4 +1,7 @@
-use crate::startup::{NativeStartup, StartupControl};
+use crate::{
+    daemon::Profile,
+    startup::{NativeStartup, StartupControl, boot},
+};
 use anyhow::Result;
 use host_agent_core::{config::SettingsPatch, connection::Connector, service::Agent};
 use std::sync::Arc;
@@ -9,6 +12,7 @@ use tray_icon::{
 pub struct Tray {
     agent: Arc<Agent>,
     startup: Result<NativeStartup>,
+    profile_dir: std::path::PathBuf,
     _icon: TrayIcon,
     login: CheckMenuItem,
     cpu: CheckMenuItem,
@@ -37,6 +41,9 @@ impl Tray {
             .is_enabled()
     }
     pub fn set_startup(&self, enabled: bool) -> Result<()> {
+        if enabled {
+            boot::ensure_login_allowed(&self.profile_dir)?;
+        }
         self.startup
             .as_ref()
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
@@ -71,12 +78,7 @@ impl Tray {
             return Event::Quit;
         }
         if event.id == *ui.login.id() {
-            let result = self
-                .startup
-                .as_ref()
-                .map_err(|e| anyhow::anyhow!(e.to_string()))
-                .and_then(|startup| startup.set_enabled(ui.login.is_checked()));
-            match result {
+            match self.set_startup(ui.login.is_checked()) {
                 Ok(()) => ui.status.set_text("Login preference saved"),
                 Err(error) => {
                     ui.status
@@ -122,8 +124,8 @@ impl Tray {
         Event::None
     }
 
-    pub fn new(agent: Arc<Agent>, config_dir: Option<&std::path::Path>) -> Result<Self> {
-        let startup = NativeStartup::new(config_dir);
+    pub fn new(agent: Arc<Agent>, profile: Profile) -> Result<Self> {
+        let startup = NativeStartup::new(profile.config_override.as_deref());
         let menu = Menu::new();
         let exposure = agent.exposure();
         let status = MenuItem::new("Sidekick — local settings", false, None);
@@ -174,6 +176,7 @@ impl Tray {
         Ok(Self {
             agent,
             startup,
+            profile_dir: profile.dir,
             _icon: icon,
             login,
             cpu,
