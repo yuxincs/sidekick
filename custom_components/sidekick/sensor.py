@@ -46,6 +46,7 @@ class MetricSensor(AgentEntity, SensorEntity):
 
 class CpuUsageSensor(MetricSensor):
     _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_suggested_display_precision = 2
 
 
 class OptionalMetricSensor(MetricSensor):

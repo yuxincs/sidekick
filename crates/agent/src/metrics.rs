@@ -15,7 +15,7 @@ pub enum Reading {
 impl fmt::Display for Reading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Percent(value) => write!(f, "{value:.1}%"),
+            Self::Percent(value) => write!(f, "{value:.2}%"),
             Self::Bytes(bytes) => write!(f, "{:.2} GB", *bytes as f64 / 1_000_000_000.0),
             Self::Celsius(value) => write!(f, "{value:.1} °C"),
         }

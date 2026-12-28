@@ -26,7 +26,9 @@ Sidekick uses a one-time pairing code and administrator approval in Home Assista
 
 The integration creates CPU and RAM usage sensors, CPU and GPU temperature sensors, a shutdown button, a Mute switch (on means muted), and a diagnostic Connection binary sensor. Metrics and actions disabled locally are unavailable. Connection remains visible even when no metrics are exposed. When the computer sleeps or powers off, Connection turns off, the other entities become unavailable, and cached metrics are cleared without error logs or setup retries. A new connection becomes available only after a fresh valid snapshot. Previously recorded history is retained when sharing is disabled.
 
-CPU usage is a percentage. Sidekick sends the amount of RAM in use as whole bytes (`memory_bytes` in `sidekick status --json`). Settings and the CLI display decimal GB (1 GB = 1,000,000,000 bytes). Home Assistant suggests GB and lets you choose another unit in the sensor settings.
+Settings and the CLI display CPU usage as a percentage with two decimal places. The Home Assistant integration suggests the same precision and preserves the full reading for automations.
+
+Sidekick sends the amount of RAM in use as whole bytes (`memory_bytes` in `sidekick status --json`). Settings and the CLI display decimal GB (1 GB = 1,000,000,000 bytes). Home Assistant suggests GB and lets you choose another unit in the sensor settings.
 
 Update both Sidekick and the Home Assistant integration for byte readings. No new pairing is needed. If you already have a percentage-based RAM sensor, use **RAM used** for the new readings and adjust any dashboard cards or automation thresholds. The old sensor keeps its separate history. With an older agent, the new RAM sensor stays unavailable.
 

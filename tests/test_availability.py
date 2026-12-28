@@ -91,7 +91,7 @@ async def test_disconnects_are_quiet_and_recovery_waits_for_fresh_data(hass, pai
     await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_ram_suggests_decimal_gb_and_preserves_bytes_for_other_units(hass, pairing_server, http_client):
+async def test_cpu_precision_and_ram_units_preserve_raw_readings(hass, pairing_server, http_client):
     _, server = pairing_server
     flow, code = await begin(hass)
     pending, _ = await claim(http_client, server, code)
@@ -101,15 +101,18 @@ async def test_ram_suggests_decimal_gb_and_preserves_bytes_for_other_units(hass,
     assert registry.async_get(RAM).unique_id == f"{DEVICE_ID}_memory_bytes"
 
     data = make_snapshot()
+    data["data"]["metrics"]["cpu_percent"] = 42.6789
     await ws.send_json(data)
     await eventually(lambda: hass.states.get(RAM).state != "unavailable")
+    assert registry.async_get(CPU).options["sensor"]["suggested_display_precision"] == 2
+    assert hass.states.get(CPU).attributes["unit_of_measurement"] == "%"
+    assert hass.states.get(CPU).state == "42.6789"
     ram = hass.states.get(RAM)
     assert float(ram.state) == pytest.approx(6.1)
     assert ram.attributes["device_class"] == "data_size"
     assert ram.attributes["state_class"] == "measurement"
     assert ram.attributes["unit_of_measurement"] == "GB"
     assert registry.async_get(RAM).options["sensor"]["suggested_display_precision"] == 2
-    assert hass.states.get(CPU).attributes["unit_of_measurement"] == "%"
 
     # Home Assistant can select another unit without losing any bytes in the agent.
     registry.async_update_entity_options(RAM, "sensor", {"unit_of_measurement": "B"})
@@ -123,7 +126,7 @@ async def test_ram_suggests_decimal_gb_and_preserves_bytes_for_other_units(hass,
     data["data"]["metrics"]["memory_percent"] = 61.0
     await ws.send_json(data)
     await eventually(lambda: hass.states.get(RAM).state == "unavailable")
-    assert entry.runtime_data.data["metrics"] == {"cpu_percent": 42.0}
+    assert entry.runtime_data.data["metrics"] == {"cpu_percent": 42.6789}
     assert hass.states.get(CONNECTION).state == "on"
     data["data"]["metrics"]["memory_bytes"] = 0
     await ws.send_json(data)

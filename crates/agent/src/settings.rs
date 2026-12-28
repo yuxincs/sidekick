@@ -639,7 +639,11 @@ mod tests {
         let cpu = "CPU usage";
         assert_eq!(
             render(cpu, true, Some(Reading::Percent(42.0))),
-            [cpu, "42.0%"]
+            [cpu, "42.00%"]
+        );
+        assert_eq!(
+            render(cpu, true, Some(Reading::Percent(42.6789))),
+            [cpu, "42.68%"]
         );
     }
 
