@@ -75,18 +75,18 @@ In a terminal or SSH session, running `sidekick` starts a background daemon and 
 | `sidekick --foreground` | Run without a tray and stay attached for a service manager or debugging. Ctrl+C stops it. |
 | `sidekick --tray` | Open the desktop app from a terminal. Stop the daemon first if it owns this profile. |
 | `sidekick startup` | Show this profile’s startup mode. The JSON field `startup` is `off`, `tray`, `headless` or `boot` when available. |
-| `sidekick --start-on-boot` or `sidekick startup boot` | Start headlessly at each system boot, before desktop login. Requires administrator approval. |
+| `sidekick startup boot` | Start headlessly at each system boot, before desktop login. Requires administrator approval. |
 | `sidekick startup headless` or `sidekick startup tray` | Start at desktop login, either without a tray or with one. |
 | `sidekick startup off` | Disable automatic startup for this profile. A running agent stays up. |
 | `sidekick disconnect` | Clear local pairing and delete the saved credential. [Revoke the pairing](#revoke-disconnect-or-pair-again) in Home Assistant if it is no longer needed. |
 
 Add `--json` to lifecycle and configuration commands for machine-readable status. The tray and headless modes apply CLI changes immediately over a local Unix socket or Windows named pipe restricted to the same OS account. No inbound network port is opened. When Sidekick is stopped, configuration commands save settings and exit. To switch from tray to daemon, choose **Quit** in the tray first. Finish or cancel any pairing in progress before stopping or restarting.
 
-Use `--config-dir PATH` on every invocation to isolate a profile, including startup registration. For example, `sidekick --config-dir ~/sidekick-server --start-on-boot` records that directory for future boots. If you already manage Sidekick with a service supervisor, use `sidekick --foreground`.
+Use `--config-dir PATH` on every invocation to isolate a profile, including startup registration. For example, `sidekick --config-dir ~/sidekick-server startup boot` records that directory for future boots. If you already manage Sidekick with a service supervisor, use `sidekick --foreground`.
 
 ### Start before login
 
-Run `sidekick --start-on-boot` once from the executable’s permanent location. Sidekick registers a headless job under your OS account starting with the next boot. Use `sidekick start` to run it now. Changing startup modes leaves the current process alone and replaces the previous mode for that profile. Each account has one boot job and one desktop login entry. Run `sidekick startup off` with the original executable and profile before moving either.
+Run `sidekick startup boot` once from the executable’s permanent location. Sidekick registers a headless job under your OS account starting with the next boot. Use `sidekick start` to run it now. Changing startup modes leaves the current process alone and replaces the previous mode for that profile. Each account has one boot job and one desktop login entry. Run `sidekick startup off` with the original executable and profile before moving either.
 
 - **macOS** uses a [LaunchDaemon](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html). Run Sidekick as your regular user. It requests `sudo` for registration. The [login Keychain](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains) may be inaccessible to the daemon. For unattended connections, [pair with file storage](#pairing-a-mac-over-ssh) if you accept an unencrypted credential file. Sidekick never switches storage automatically.
 - **Linux** uses a [systemd system service](https://man7.org/linux/man-pages/man5/systemd.service.5.html). Run Sidekick as your regular user. It requests `sudo` to install and enable the unit or to remove it.

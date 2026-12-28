@@ -90,7 +90,7 @@ fn help_errors_and_invalid_inputs_leave_the_profile_untouched() {
     let dir = temp.path().join("new profile");
     let _cleanup = StopOnDrop(&dir);
     let help = success(invoke(&dir, &["--help"]).unwrap());
-    assert!(help.contains("--start-on-boot"));
+    assert!(help.contains("startup"));
     let startup_help = success(invoke(&dir, &["startup", "--help"]).unwrap());
     assert!(startup_help.contains("boot") && startup_help.contains("before login"));
     for args in [
@@ -110,9 +110,6 @@ fn help_errors_and_invalid_inputs_leave_the_profile_untouched() {
         &["pair", "http://localhost", "--code-stdin"],
         &["pair", "https://ha.local/?token=sensitive", "--code-stdin"],
         &["startup", "invalid"],
-        &["--start-on-boot", "status"],
-        &["--start-on-boot", "--tray"],
-        &["--start-on-boot", "--foreground"],
         &["--headless", "status"],
         &["--foreground", "status"],
         &["--foreground", "--json"],

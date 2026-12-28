@@ -25,9 +25,6 @@ pub struct Cli {
     /// Start the background daemon (same as start)
     #[arg(long, conflicts_with_all = ["tray", "daemon_child"])]
     pub headless: bool,
-    /// Register headless startup before login at the next boot (same as startup boot)
-    #[arg(long)]
-    pub start_on_boot: bool,
     /// Run without the tray and keep the process attached to this terminal
     #[arg(long, conflicts_with_all = ["tray", "autostart", "daemon_child"])]
     pub foreground: bool,
@@ -195,15 +192,6 @@ pub enum Action {
 
 impl Cli {
     pub fn action(&mut self, terminal: bool) -> Result<Action> {
-        if self.start_on_boot {
-            ensure!(
-                self.command.is_none(),
-                "Use --start-on-boot without a command"
-            );
-            self.command = Some(Command::Startup {
-                mode: Startup::Boot,
-            });
-        }
         let Some(command) = self.command.take() else {
             // The OS supervises its own process. Do not detach
             // from that manager or recursively spawn from a daemon child.
@@ -398,19 +386,21 @@ mod tests {
 
     #[test]
     fn boot_registration_runs_in_the_invoking_cli() {
-        for args in [vec!["--start-on-boot"], vec!["startup", "boot"]] {
-            let mut cli = Cli::parse_from(
-                ["sidekick", "--config-dir", "some profile", "--json"]
-                    .into_iter()
-                    .chain(args),
-            );
-            assert!(matches!(
-                cli.action(true).unwrap(),
-                Action::Startup(Some(StartupMode::Boot))
-            ));
-            assert_eq!(cli.config_dir, Some(PathBuf::from("some profile")));
-            assert!(cli.json);
-        }
+        assert!(Cli::try_parse_from(["sidekick", "--start-on-boot"]).is_err());
+        let mut cli = Cli::parse_from([
+            "sidekick",
+            "--config-dir",
+            "some profile",
+            "startup",
+            "boot",
+            "--json",
+        ]);
+        assert!(matches!(
+            cli.action(true).unwrap(),
+            Action::Startup(Some(StartupMode::Boot))
+        ));
+        assert_eq!(cli.config_dir, Some(PathBuf::from("some profile")));
+        assert!(cli.json);
         for flag in [
             "--daemon-child",
             "--autostart",
@@ -418,7 +408,7 @@ mod tests {
             "--foreground",
             "--tray",
         ] {
-            let mut cli = Cli::parse_from(["sidekick", "--start-on-boot", flag]);
+            let mut cli = Cli::parse_from(["sidekick", flag, "startup", "boot"]);
             assert!(cli.action(false).is_err());
         }
         let mut cli = Cli::parse_from(["sidekick", "startup", "off"]);
