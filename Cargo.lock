@@ -2929,6 +2929,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -3340,6 +3341,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-io-kit",
  "plist",
+ "quick-xml 0.42.0",
  "rpassword",
  "rustix 1.1.6",
  "security-framework",

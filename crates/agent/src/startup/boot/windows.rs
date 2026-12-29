@@ -33,19 +33,29 @@ impl NativeBoot {
         })
     }
 
-    fn matches_target(
-        &self,
-        user: &str,
-        executable: &str,
-        arguments: &str,
-        account_name: impl FnOnce() -> Result<String>,
-    ) -> Result<bool> {
-        // Windows can normalize the principal SID to DOMAIN\user. Only look
-        // up our own name, never a potentially unrelated account from a task.
-        Ok(self.executable == executable
+    fn matches_target(&self, xml: &str, executable: &str, arguments: &str) -> bool {
+        // IPrincipal::UserId can return a bare username, losing the domain.
+        // The task XML preserves the exact SID Sidekick registered.
+        #[derive(serde::Deserialize)]
+        struct Task {
+            #[serde(rename = "Principals")]
+            principals: Principals,
+        }
+        #[derive(serde::Deserialize)]
+        struct Principals {
+            #[serde(rename = "Principal")]
+            principal: Principal,
+        }
+        #[derive(serde::Deserialize)]
+        struct Principal {
+            #[serde(rename = "UserId")]
+            user_id: String,
+        }
+
+        self.executable == executable
             && self.arguments == arguments
-            && (user == self.sid
-                || (user.contains('\\') && user.eq_ignore_ascii_case(&account_name()?))))
+            && quick_xml::de::from_str::<Task>(xml)
+                .is_ok_and(|task| task.principals.principal.user_id == self.sid)
     }
 
     fn name(&self) -> String {
@@ -146,20 +156,6 @@ mod native {
         },
         core::{BSTR, Interface},
     };
-    use windows_sys::Win32::Security::Authentication::Identity::{
-        GetUserNameExW, NameSamCompatible,
-    };
-
-    fn current_account_name() -> Result<String> {
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        // SAFETY: The buffer has room for len UTF-16 units. On success Windows
-        // returns the number written excluding the terminating NUL.
-        if unsafe { GetUserNameExW(NameSamCompatible, buf.as_mut_ptr(), &mut len) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(String::from_utf16(&buf[..len as usize])?)
-    }
 
     struct Apartment;
     impl Drop for Apartment {
@@ -279,7 +275,7 @@ mod native {
         }
 
         fn matches(&self, def: &ITaskDefinition) -> Result<bool> {
-            let (mut user, mut path, mut args) = (BSTR::new(), BSTR::new(), BSTR::new());
+            let (mut xml, mut path, mut args) = (BSTR::new(), BSTR::new(), BSTR::new());
             let (mut logon, mut level) =
                 (TASK_LOGON_TYPE::default(), TASK_RUNLEVEL_TYPE::default());
             let (mut actions, mut triggers) = (0, 0);
@@ -289,7 +285,6 @@ mod native {
             // correctly typed output storage. Scheduler collections are 1-based.
             unsafe {
                 let principal = def.Principal()?;
-                principal.UserId(&mut user)?;
                 principal.LogonType(&mut logon)?;
                 principal.RunLevel(&mut level)?;
                 let list = def.Actions()?;
@@ -318,13 +313,13 @@ mod native {
                 let action: IExecAction = action.cast()?;
                 action.Path(&mut path)?;
                 action.Arguments(&mut args)?;
+                def.XmlText(&mut xml)?;
             }
-            self.matches_target(
-                &String::try_from(user)?,
+            Ok(self.matches_target(
+                &String::try_from(xml)?,
                 &String::try_from(path)?,
                 &String::try_from(args)?,
-                current_account_name,
-            )
+            ))
         }
     }
 
@@ -366,11 +361,7 @@ mod tests {
         ));
         let other = NativeBoot::for_user(SID.into(), PROGRAM, r"D:\").unwrap();
         assert_eq!(other.name(), task.name());
-        assert!(
-            !task
-                .matches_target(SID, PROGRAM, &other.arguments, || unreachable!())
-                .unwrap()
-        );
+        assert!(!task.matches_target(&xml, PROGRAM, &other.arguments));
         assert!(other.arguments.ends_with(r#""D:\\""#));
         let other = NativeBoot::for_user("S-1-5-21-1001".into(), PROGRAM, r"D:\").unwrap();
         assert_ne!(other.name(), task.name());
@@ -379,15 +370,18 @@ mod tests {
     #[test]
     fn task_must_match_the_exact_program_and_current_account() {
         let task = NativeBoot::for_user(SID.into(), PROGRAM, r"C:\profile").unwrap();
-        let matches = |user: &str, path: &str| {
-            task.matches_target(user, path, &task.arguments, || Ok(r"DESKTOP\Jane".into()))
-                .unwrap()
-        };
-        assert!(matches(SID, PROGRAM));
-        assert!(matches(r"desktop\Jane", PROGRAM));
-        assert!(!matches(r"OTHER\Jane", PROGRAM));
-        assert!(!matches("S-1-5-21-1001", PROGRAM));
-        assert!(!matches(SID, r"D:\sidekick.exe"));
+        let xml = task.xml().unwrap();
+        let matches = |xml: &str| task.matches_target(xml, PROGRAM, &task.arguments);
+        assert!(matches(&xml));
+        assert!(!task.matches_target(&xml, r"D:\sidekick.exe", &task.arguments));
+        for user in ["Jane", r"OTHER\Jane", "S-1-5-21-1001"] {
+            assert!(!matches(&xml.replace(SID, user)));
+        }
+        assert!(!matches(&xml.replace("UserId", "GroupId")));
+        assert!(!matches(
+            &xml.replace("</UserId>", "</UserId><UserId>Jane</UserId>")
+        ));
+        assert!(!matches("<Task/>"));
     }
 
     #[test]
